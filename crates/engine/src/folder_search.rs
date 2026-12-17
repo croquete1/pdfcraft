@@ -430,11 +430,9 @@ fn search_file(path: &Path, options: &Options, room: usize, cancel: &AtomicBool,
     // A whole-search deadline also bounds opening a slow or disconnected file.
     let open_limit = deadline.map_or(options.open_limit, |d| options.open_limit.min(d.saturating_duration_since(Instant::now())));
     let root = options.folder.clone();
-    let (bytes, pages) = match open_with(path, open_limit, cancel, left, move |path| {
-        match check_file(&root, path) {
-            Ok(()) => load(path),
-            Err(skip) => Opened::Skip(skip),
-        }
+    let (bytes, pages) = match open_with(path, open_limit, cancel, left, move |path| match check_file(&root, path) {
+        Ok(()) => load(path),
+        Err(skip) => Opened::Skip(skip),
     }) {
         Opened::File(bytes, pages) => (bytes, pages),
         Opened::Skip(skip) => {

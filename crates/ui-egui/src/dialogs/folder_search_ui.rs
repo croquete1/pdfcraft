@@ -3,12 +3,13 @@
 
 use std::path::PathBuf;
 use std::sync::{
-    Arc, Mutex, mpsc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
+    mpsc,
 };
 
-use craft::host::{PickRequest, Wake};
 use craft::host::queue::{Cancel, JobQueue, Priority, QueueOptions};
+use craft::host::{PickRequest, Wake};
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, clicked};
@@ -290,12 +291,11 @@ impl FolderSearch {
                     let page = fmt(tl!("Page {label}"), &[("label", &hit.page.saturating_add(1).to_string())]);
                     let label = format!("{name}, {page}: …{} {} {}…", hit.before, hit.text, hit.after);
                     ui.push_id((file_index, match_index), |ui| {
-                        let label = if *selected == Some((file_index, match_index)) {
-                            fmt(tl!("Selected: {result}"), &[("result", &label)])
-                        } else {
-                            label
-                        };
-                        if clicked(&Button::new(label).show(ui)) && let Some(options) = &progress.searched_options {
+                        let label =
+                            if *selected == Some((file_index, match_index)) { fmt(tl!("Selected: {result}"), &[("result", &label)]) } else { label };
+                        if clicked(&Button::new(label).show(ui))
+                            && let Some(options) = &progress.searched_options
+                        {
                             *selected = Some((file_index, match_index));
                             open = Some(FolderHit {
                                 path: file.path.clone(),
@@ -414,8 +414,11 @@ impl PdfCraftApp {
         let pick = PickRequest::folder("edit.search_folder").title(tl!("Search a folder").to_string());
         self.pick_first(pick, None, move |app, _, folder| {
             let wake = app.wake.clone();
-            let queue =
-                JobQueue::new(app.host.jobs_shared().clone(), wake.clone(), QueueOptions { lanes: 1, name: "folder-search", ..QueueOptions::default() });
+            let queue = JobQueue::new(
+                app.host.jobs_shared().clone(),
+                wake.clone(),
+                QueueOptions { lanes: 1, name: "folder-search", ..QueueOptions::default() },
+            );
             app.stop_folder_search();
             app.pending_folder_hit = None;
             app.folder_search = Some(Arc::new(Mutex::new(FolderSearch::new(folder, fields, queue, wake))));
@@ -427,7 +430,9 @@ impl PdfCraftApp {
         self.folder_search_scope = true;
         if self.active_ids().is_some() {
             self.choose_right_panel(Some(crate::RightPanel::Search));
-        } else if !self.dialogs.is_open::<FolderSearchDialog>() && let Some(search) = self.folder_search.clone() {
+        } else if !self.dialogs.is_open::<FolderSearchDialog>()
+            && let Some(search) = self.folder_search.clone()
+        {
             crate::dialogs::host::open(self, FolderSearchDialog { id: dialog_id("folder-search"), search });
         }
     }

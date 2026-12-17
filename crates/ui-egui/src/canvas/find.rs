@@ -191,9 +191,10 @@ impl DocView {
         expected_text: &str,
     ) -> bool {
         let Some(text) = self.session.texts.get(&page) else { return false };
-        let exact = text.find_opts(query.trim(), case_sensitive, whole_words).into_iter().any(|range| {
-            range.start == start && text.text_of(range).split_whitespace().collect::<Vec<_>>().join(" ") == expected_text
-        });
+        let exact = text
+            .find_opts(query.trim(), case_sensitive, whole_words)
+            .into_iter()
+            .any(|range| range.start == start && text.text_of(range).split_whitespace().collect::<Vec<_>>().join(" ") == expected_text);
         if !exact {
             return false;
         }

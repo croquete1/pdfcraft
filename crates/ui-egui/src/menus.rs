@@ -735,7 +735,13 @@ mod tests {
                 vec!["comment.copy", "comment.paste"],
                 vec!["edit.column_select", "edit.snapshot"],
                 vec!["edit.attach", "form.clear"],
-                vec!["edit.find", "edit.replace", "edit.advanced_search", #[cfg(not(target_arch = "wasm32"))] "edit.search_folder"],
+                vec![
+                    "edit.find",
+                    "edit.replace",
+                    "edit.advanced_search",
+                    #[cfg(not(target_arch = "wasm32"))]
+                    "edit.search_folder"
+                ],
                 vec!["app.preferences"],
             ]
         );

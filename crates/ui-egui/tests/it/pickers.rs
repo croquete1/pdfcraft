@@ -183,8 +183,7 @@ fn folder_search_opens_a_result_and_keeps_other_results_available() {
     h.get_by_label_contains("Matches: 3.");
     h.get_by(|n| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|s| s.contains("Page 3:"))).click();
     settle(&mut h, "the selected folder result", |app| {
-        app.views.len() == 1
-            && app.views[0].find.as_ref().and_then(|f| f.matches.current_match()).is_some_and(|m| m.page == 2)
+        app.views.len() == 1 && app.views[0].find.as_ref().and_then(|f| f.matches.current_match()).is_some_and(|m| m.page == 2)
     });
     h.steps(3);
     let doc = h.state().session.get(h.state().views[0].id).unwrap();
@@ -192,8 +191,7 @@ fn folder_search_opens_a_result_and_keeps_other_results_available() {
     h.get_by_label_contains("Matches: 3.");
     h.get_by(|n| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|s| s.contains("Page 2:"))).click();
     settle(&mut h, "another result in the existing tab", |app| {
-        app.views.len() == 1
-            && app.views[0].find.as_ref().and_then(|f| f.matches.current_match()).is_some_and(|m| m.page == 1)
+        app.views.len() == 1 && app.views[0].find.as_ref().and_then(|f| f.matches.current_match()).is_some_and(|m| m.page == 1)
     });
     assert_eq!(h.state().views.len(), 1);
     drop(h);

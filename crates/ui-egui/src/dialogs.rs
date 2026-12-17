@@ -10,6 +10,8 @@ pub mod bookmark_styles_ui;
 pub(super) mod comment_props;
 pub(super) mod convert_colours_ui;
 pub(crate) mod duplicate_field;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod folder_search_ui;
 pub(super) mod hairlines_ui;
 pub(crate) mod host;
 pub(super) mod marks_picture;
@@ -29,8 +31,6 @@ pub(crate) mod signature;
 pub(super) mod standards_ui;
 pub(crate) mod summarize;
 pub(super) mod word_count_ui;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod folder_search_ui;
 
 pub(crate) use prompts::shorten_middle;
 
