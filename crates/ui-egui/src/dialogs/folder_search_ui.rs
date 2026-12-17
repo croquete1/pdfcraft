@@ -437,7 +437,7 @@ impl PdfCraftApp {
         }
     }
 
-    pub(crate) fn folder_search_pass(&mut self) {
+    pub(crate) fn folder_search_pass(&mut self, ctx: &egui::Context) {
         if let Some(answer) = self.dialogs.take::<FolderSearchDialog>() {
             match answer {
                 DialogResult::Ok(hit) => self.open_folder_search_hit(hit),
@@ -446,6 +446,9 @@ impl PdfCraftApp {
             }
         }
         self.finish_folder_search_hit();
+        if let Some(hit) = &self.pending_folder_hit {
+            ctx.request_repaint_after(hit.deadline.saturating_duration_since(std::time::Instant::now()));
+        }
         let visible = self.dialogs.is_open::<FolderSearchDialog>()
             || (self.folder_search_scope && self.active_ids().is_some() && self.right() == Some(crate::RightPanel::Search))
             || self.pending_folder_hit.is_some();

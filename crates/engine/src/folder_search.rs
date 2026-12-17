@@ -560,7 +560,8 @@ fn check_file(root: &Path, path: &Path) -> Result<(), Skip> {
         let std::path::Component::Normal(name) = part else { return Err(Skip::LinkOrSpecialFile) };
         at.push(name);
         let metadata = at.symlink_metadata().map_err(|error| Skip::Unreadable(error.to_string()))?;
-        if linked(&metadata) || if parts.peek().is_some() { !metadata.is_dir() } else { !metadata.is_file() } {
+        let expected_kind = if parts.peek().is_some() { metadata.is_dir() } else { metadata.is_file() };
+        if linked(&metadata) || !expected_kind {
             return Err(Skip::LinkOrSpecialFile);
         }
     }

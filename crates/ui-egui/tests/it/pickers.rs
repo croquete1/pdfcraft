@@ -165,6 +165,56 @@ fn press(r: &mut Rig, label: &str) {
     r.steps(2);
 }
 
+/// Regressions for #5439: exercise the native picker, background engine, dialog-to-panel
+/// handoff and existing-tab navigation together, using the same scripted host as file opening.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn folder_search_opens_a_result_and_keeps_other_results_available() {
+    let dir = scratch("folder-search");
+    let file = dir.join("a.pdf");
+    std::fs::write(&file, fixture(3)).unwrap();
+    let mut h = harness(&[]);
+    assert!(h.execute("edit.advanced_search"));
+    assert!(matches!(h.files.requests().first().map(|r| r.kind), Some(PickKind::Folder)));
+    h.answer(Picked::Paths(vec![dir.clone()]));
+    type_into(&mut h, "Search", "Page");
+    press(&mut h, "Search");
+    h.steps(6);
+    h.get_by_label_contains("Matches: 3.");
+    h.get_by(|n| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|s| s.contains("Page 3:"))).click();
+    settle(&mut h, "the selected folder result", |app| {
+        app.views.len() == 1
+            && app.views[0].find.as_ref().and_then(|f| f.matches.current_match()).is_some_and(|m| m.page == 2)
+    });
+    h.steps(3);
+    let doc = h.state().session.get(h.state().views[0].id).unwrap();
+    assert_eq!(doc.path.as_deref(), Some(file.to_string_lossy().as_ref()));
+    h.get_by_label_contains("Matches: 3.");
+    h.get_by(|n| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|s| s.contains("Page 2:"))).click();
+    settle(&mut h, "another result in the existing tab", |app| {
+        app.views.len() == 1
+            && app.views[0].find.as_ref().and_then(|f| f.matches.current_match()).is_some_and(|m| m.page == 1)
+    });
+    assert_eq!(h.state().views.len(), 1);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelling_the_folder_search_picker_does_not_open_any_document() {
+    let mut h = harness(&[]);
+    assert!(h.execute("edit.search_folder"));
+    assert!(matches!(h.files.requests().first().map(|r| r.kind), Some(PickKind::Folder)));
+    h.answer(Picked::Cancelled);
+    h.steps(3);
+    assert!(h.state().views.is_empty());
+    assert_eq!(h.files.open(), 0);
+    assert!(h.execute("edit.search_folder"), "a second attempt remains available");
+    assert_eq!(h.files.open(), 1);
+    h.answer(Picked::Cancelled);
+}
+
 #[test]
 fn file_open_returns_at_once_and_opens_the_pick_when_preparation_finishes() {
     let dir = scratch("open");
