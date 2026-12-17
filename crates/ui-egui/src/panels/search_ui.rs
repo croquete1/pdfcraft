@@ -55,6 +55,10 @@ impl ItemSource<Hit> for Results {}
 /// Draw the Search panel with its query, options, progress and clickable result excerpts.
 pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
     let result = PanelResult::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    if craft::ui::contract::clicked(&craft::ui::buttons::Button::new(tl!("Search a folder…").to_string()).show(ui)) {
+        app.execute(ui.ctx(), "edit.search_folder");
+    }
     let Some((index, id)) = app.active_ids() else { return result };
     let pages = app.session.get(id).map_or(0, |d| d.info.pages.len());
     let Some(view) = app.views.get_mut(index) else { return result };

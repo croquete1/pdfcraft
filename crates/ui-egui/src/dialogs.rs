@@ -29,6 +29,8 @@ pub(crate) mod signature;
 pub(super) mod standards_ui;
 pub(crate) mod summarize;
 pub(super) mod word_count_ui;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod folder_search_ui;
 
 pub(crate) use prompts::shorten_middle;
 

@@ -938,6 +938,19 @@ impl PdfCraftApp {
         let _ = path;
     }
 
+    /// Open a folder-search hit at its physical page, using the normal tab reuse and pending-open path.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn open_folder_search_hit(&mut self, path: &std::path::Path, page: usize) {
+        let Some(path) = path.to_str() else {
+            self.notify_tr("This file name cannot be represented as text.");
+            return;
+        };
+        let destination = pdfcraft_render::RemoteDestination::Page { page, view: pdfcraft_render::DestView::Top };
+        if let OpenOutcome::Failed(error) = self.open_file_request(path, Some(destination), None, None, None) {
+            self.notify(error);
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_path(&mut self, path: &str) -> OpenOutcome {
         self.open_path_request(path, None, None, None)
