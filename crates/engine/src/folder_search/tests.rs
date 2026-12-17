@@ -636,13 +636,33 @@ fn a_read_that_blocks_ends_at_the_time_limit_and_at_stop() {
     let folder = Folder::new();
     let pipe = folder.0.join("a.pdf");
     assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
-    let mut options = Options::new(&folder.0, "needle");
-    options.open_limit = PAGE_LIMIT;
     let left = none_left();
-    assert_eq!(super::search_file(&pipe, &options, 10, &AtomicBool::new(false), &left, None).skip, Some(Skip::TooSlow));
-    assert!(super::search_file(&pipe, &options, 10, &AtomicBool::new(true), &left, None).cancelled);
+    // Exercise the underlying open watchdog directly, because the production reader now
+    // refuses a special file even if it replaced a regular file after enumeration.
+    assert!(matches!(super::open(&pipe, PAGE_LIMIT, &AtomicBool::new(false), &left), super::Opened::Skip(Skip::TooSlow)));
+    assert!(matches!(super::open(&pipe, PAGE_LIMIT, &AtomicBool::new(true), &left), super::Opened::Cancelled));
     assert_eq!(super::running(&left), 2, "both are still in the read, and counted");
     drop(fs::File::options().write(true).open(&pipe).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_enumerated_file_replaced_by_a_link_is_refused_at_read_time() {
+    let folder = Folder::new();
+    let outside = Folder::new();
+    let secret = outside.write("secret.pdf", &pdf(&["needle"]));
+    let path = folder.write("a.pdf", &pdf(&["needle"]));
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&secret, &path).unwrap();
+    let options = Options::new(&folder.0, "needle");
+    let read = super::search_file(&path, &options, 10, &AtomicBool::new(false), &none_left(), None);
+    assert_eq!(read.skip, Some(Skip::LinkOrSpecialFile));
+    assert!(read.matches.is_empty());
+    let nested = folder.0.join("nested");
+    std::os::unix::fs::symlink(&outside.0, &nested).unwrap();
+    let read = super::search_file(&nested.join("secret.pdf"), &options, 10, &AtomicBool::new(false), &none_left(), None);
+    assert_eq!(read.skip, Some(Skip::LinkOrSpecialFile));
+    assert!(read.matches.is_empty());
 }
 
 #[test]

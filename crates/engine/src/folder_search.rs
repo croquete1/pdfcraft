@@ -429,7 +429,13 @@ fn search_file(path: &Path, options: &Options, room: usize, cancel: &AtomicBool,
     let mut read = FileRead::default();
     // A whole-search deadline also bounds opening a slow or disconnected file.
     let open_limit = deadline.map_or(options.open_limit, |d| options.open_limit.min(d.saturating_duration_since(Instant::now())));
-    let (bytes, pages) = match open(path, open_limit, cancel, left) {
+    let root = options.folder.clone();
+    let (bytes, pages) = match open_with(path, open_limit, cancel, left, move |path| {
+        match check_file(&root, path) {
+            Ok(()) => load(path),
+            Err(skip) => Opened::Skip(skip),
+        }
+    }) {
         Opened::File(bytes, pages) => (bytes, pages),
         Opened::Skip(skip) => {
             read.skip = Some(skip);
@@ -539,10 +545,39 @@ fn read_queued(
     read
 }
 
+/// Recheck the root, intermediate directories and leaf before opening an enumerated file.
+/// This detects replacements that have already happened, not an atomic defence against a
+/// concurrent filesystem mutation between the metadata lookup and the open.
+fn check_file(root: &Path, path: &Path) -> Result<(), Skip> {
+    let relative = path.strip_prefix(root).map_err(|_| Skip::LinkOrSpecialFile)?;
+    let mut at = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    let root_meta = at.symlink_metadata().map_err(|error| Skip::Unreadable(error.to_string()))?;
+    if linked(&root_meta) || !root_meta.is_dir() {
+        return Err(Skip::LinkOrSpecialFile);
+    }
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else { return Err(Skip::LinkOrSpecialFile) };
+        at.push(name);
+        let metadata = at.symlink_metadata().map_err(|error| Skip::Unreadable(error.to_string()))?;
+        if linked(&metadata) || if parts.peek().is_some() { !metadata.is_dir() } else { !metadata.is_file() } {
+            return Err(Skip::LinkOrSpecialFile);
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return Err(Skip::LinkOrSpecialFile);
+    }
+    Ok(())
+}
+
 fn read_bytes(path: &Path) -> Result<Vec<u8>, Skip> {
     let unreadable = |error: std::io::Error| Skip::Unreadable(error.to_string());
     let file = std::fs::File::open(path).map_err(unreadable)?;
-    if file.metadata().map_err(unreadable)?.len() > MAX_FILE_BYTES {
+    let metadata = file.metadata().map_err(unreadable)?;
+    if !metadata.is_file() {
+        return Err(Skip::LinkOrSpecialFile);
+    }
+    if metadata.len() > MAX_FILE_BYTES {
         return Err(Skip::TooLarge);
     }
     let mut bytes = Vec::new();
@@ -562,11 +597,22 @@ enum Opened {
 
 /// Load the file on a thread of its own: a read lasts as long as its disk or share takes, and the
 /// render pool's watchdog doesn't cover parsing.
+#[cfg(test)]
 fn open(path: &Path, limit: Duration, cancel: &AtomicBool, left: &Mutex<Vec<Retiring>>) -> Opened {
+    open_with(path, limit, cancel, left, load)
+}
+
+fn open_with(
+    path: &Path,
+    limit: Duration,
+    cancel: &AtomicBool,
+    left: &Mutex<Vec<Retiring>>,
+    loader: impl FnOnce(&Path) -> Opened + Send + 'static,
+) -> Opened {
     let (sender, receiver) = mpsc::channel();
     let path = path.to_path_buf();
     let spawned = std::thread::Builder::new().name("folder-search-open".into()).spawn(move || {
-        let _ = sender.send(load(&path));
+        let _ = sender.send(loader(&path));
     });
     let thread = match spawned {
         Ok(thread) => thread,

@@ -967,6 +967,10 @@ impl PdfCraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn finish_folder_search_hit(&mut self) {
         let Some(hit) = self.pending_folder_hit.take() else { return };
+        if std::time::Instant::now() >= hit.deadline {
+            self.notify_tr("The search result is no longer available.");
+            return;
+        }
         let Some(path) = hit.path.to_str() else { return };
         let Some(index) = self.tab_showing(path) else {
             if self.pending_opens.iter().any(|p| p.path.as_deref().is_some_and(|p| same_file(p, path)))
@@ -995,7 +999,7 @@ impl PdfCraftApp {
             self.pending_folder_hit = Some(hit);
             return;
         }
-        if !view.reveal_folder_match(hit.page, hit.start, &hit.query, hit.case_sensitive, hit.whole_words) {
+        if !view.reveal_folder_match(hit.page, hit.start, &hit.query, hit.case_sensitive, hit.whole_words, &hit.text) {
             self.notify_tr("The search result is no longer available.");
         }
     }

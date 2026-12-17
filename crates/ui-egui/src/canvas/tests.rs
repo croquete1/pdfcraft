@@ -131,11 +131,12 @@ fn find_for_a_selection_starts_at_the_selected_match() {
 #[test]
 fn a_folder_result_selects_the_second_match_on_its_own_page() {
     let mut v = text_view("abc abc");
-    assert!(v.reveal_folder_match(1, 4, "abc", false, true));
+    assert!(v.reveal_folder_match(1, 4, "abc", false, true, "abc"));
     let f = v.find.as_ref().unwrap();
     assert_eq!(f.matches.current_match().map(|m| (m.page, m.range.clone())), Some((1, 4..7)));
     // A changed file must not navigate to some other occurrence.
-    assert!(!v.reveal_folder_match(1, 2, "abc", false, true));
+    assert!(!v.reveal_folder_match(1, 4, "abc", false, true, "ABC"));
+    assert!(!v.reveal_folder_match(1, 2, "abc", false, true, "abc"));
     assert_eq!(v.find.as_ref().unwrap().matches.current_match().map(|m| (m.page, m.range.clone())), Some((1, 4..7)));
 }
 

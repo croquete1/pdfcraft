@@ -212,6 +212,8 @@ pub(crate) struct FolderHit {
     pub(crate) query: String,
     pub(crate) case_sensitive: bool,
     pub(crate) whole_words: bool,
+    pub(crate) text: String,
+    pub(crate) deadline: std::time::Instant,
 }
 
 /// The app and the no-document dialog share the same search, so opening a result never loses it.
@@ -292,6 +294,8 @@ impl FolderSearch {
                                 query: options.query.clone(),
                                 case_sensitive: options.case_sensitive,
                                 whole_words: options.whole_words,
+                                text: hit.text.clone(),
+                                deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
                             });
                         }
                     });
@@ -347,6 +351,10 @@ impl StackDialog for FolderSearchDialog {
 
 /// Draw the persistent folder scope next to the active PDF.
 pub(crate) fn show_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+    if crate::agent_scope::confined() {
+        Text::new(tl!("Use the folder_search tool for agent searches.").to_string()).show(ui);
+        return;
+    }
     if clicked(&Button::new(tl!("Browse…").to_string()).show(ui)) {
         app.choose_folder_search_directory();
     }
@@ -380,7 +388,7 @@ impl PdfCraftApp {
         if self.picks_pending() {
             return;
         }
-        let pick = PickRequest::folder("edit.search_folder").title(tl!("Search a folder"));
+        let pick = PickRequest::folder("edit.search_folder").title(tl!("Search a folder").to_string());
         self.pick_first(pick, None, |app, _, folder| {
             let wake = app.wake.clone();
             let queue = JobQueue::new(app.host.jobs_shared().clone(), wake.clone(), QueueOptions { lanes: 1, name: "folder-search", ..QueueOptions::default() });

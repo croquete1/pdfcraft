@@ -180,9 +180,21 @@ impl DocView {
 
     /// Select the folder-search occurrence after its page text has arrived.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn reveal_folder_match(&mut self, page: usize, start: usize, query: &str, case_sensitive: bool, whole_words: bool) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reveal_folder_match(
+        &mut self,
+        page: usize,
+        start: usize,
+        query: &str,
+        case_sensitive: bool,
+        whole_words: bool,
+        expected_text: &str,
+    ) -> bool {
         let Some(text) = self.session.texts.get(&page) else { return false };
-        if !text.find_opts(query.trim(), case_sensitive, whole_words).iter().any(|range| range.start == start) {
+        let exact = text.find_opts(query.trim(), case_sensitive, whole_words).into_iter().any(|range| {
+            range.start == start && text.text_of(range).split_whitespace().collect::<Vec<_>>().join(" ") == expected_text
+        });
+        if !exact {
             return false;
         }
         let f = self.find.get_or_insert_with(Default::default);
