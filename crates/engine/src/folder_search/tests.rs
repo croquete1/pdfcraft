@@ -46,7 +46,7 @@ fn static_xfa_pdf(text: &str) -> Vec<u8> {
 
 /// An encrypted search fixture, using the same permissions and algorithm as the engine tests.
 fn protected(user: &str, owner: &str, permissions: i32) -> Arc<Vec<u8>> {
-    let mut doc = pdfcraft_cos::Document::open(Arc::new(pdf(&["searchable", "searchable"]))).unwrap();
+    let mut doc = pdfcraft_cos::Document::open(Arc::new(pdf(&["Page 1", "Page 2"]))).unwrap();
     doc.set_encryption_legacy(&pdfcraft_cos::NewEncryption {
         algorithm: pdfcraft_cos::Algorithm::Aes256,
         user_password: user,
