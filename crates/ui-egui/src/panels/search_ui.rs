@@ -56,8 +56,28 @@ impl ItemSource<Hit> for Results {}
 pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
     let result = PanelResult::default();
     #[cfg(not(target_arch = "wasm32"))]
-    if craft::ui::contract::clicked(&craft::ui::buttons::Button::new(tl!("Search a folder…").to_string()).show(ui)) {
-        app.execute(ui.ctx(), "edit.search_folder");
+    {
+        use craft::ui::{buttons::Button, contract::clicked};
+        Text::new(tl!("Look in").to_string()).show(ui);
+        Row::new().show(ui, |ui, _| {
+            if clicked(&Button::new(tl!("This document").to_string()).enabled(app.folder_search_scope).show(ui)) {
+                app.folder_search_scope = false;
+                app.pending_folder_hit = None;
+                app.stop_folder_search();
+                if let Some((index, _)) = app.active_ids() {
+                    let find = app.views[index].find.get_or_insert_with(Default::default);
+                    find.in_panel = true;
+                    find.bar.open();
+                }
+            }
+            if clicked(&Button::new(tl!("A folder").to_string()).enabled(!app.folder_search_scope).show(ui)) {
+                app.execute(ui.ctx(), "edit.search_folder");
+            }
+        });
+        if app.folder_search_scope {
+            crate::dialogs::folder_search_ui::show_panel(app, ui);
+            return result;
+        }
     }
     let Some((index, id)) = app.active_ids() else { return result };
     let pages = app.session.get(id).map_or(0, |d| d.info.pages.len());

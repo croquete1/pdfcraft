@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::{
-    Arc, mpsc,
+    Arc, Mutex, mpsc,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -24,7 +24,7 @@ use crate::{PdfCraftApp, i18n::fmt};
 
 const MAX_SKIPPED_SHOWN: usize = 200;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Fields {
     query: String,
     subfolders: bool,
@@ -57,6 +57,7 @@ struct Progress {
     files: Vec<FileMatches>,
     skipped: Vec<Skipped>,
     outcome: Option<Result<Summary, String>>,
+    searched_options: Option<Options>,
 }
 
 impl Drop for Progress {
@@ -107,6 +108,7 @@ impl Progress {
         self.files.clear();
         self.skipped.clear();
         self.outcome = None;
+        self.searched_options = Some(options.clone());
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.job = Some(Job { receiver, cancel: cancel.clone() });
@@ -201,114 +203,202 @@ fn reason(skip: &Skip) -> String {
     }
 }
 
-struct FolderSearchDialog {
-    id: DialogId,
+/// A hit carries the options of the search that produced it, not the current editable fields.
+#[derive(Clone)]
+pub(crate) struct FolderHit {
+    pub(crate) path: PathBuf,
+    pub(crate) page: usize,
+    pub(crate) start: usize,
+    pub(crate) query: String,
+    pub(crate) case_sensitive: bool,
+    pub(crate) whole_words: bool,
+}
+
+/// The app and the no-document dialog share the same search, so opening a result never loses it.
+pub(crate) type SharedSearch = Arc<Mutex<FolderSearch>>;
+
+pub(crate) struct FolderSearch {
     folder: PathBuf,
     fields: Fields,
     progress: Progress,
     queue: JobQueue<u64, ()>,
     wake: Wake,
     serial: u64,
+    selected: Option<(usize, usize)>,
 }
 
-impl FolderSearchDialog {
+impl FolderSearch {
     fn new(folder: PathBuf, queue: JobQueue<u64, ()>, wake: Wake) -> Self {
-        Self { id: dialog_id("folder-search"), folder, fields: Fields::default(), progress: Progress::default(), queue, wake, serial: 0 }
+        Self { folder, fields: Fields::default(), progress: Progress::default(), queue, wake, serial: 0, selected: None }
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui, max_height: f32) -> Option<FolderHit> {
+        while self.queue.try_recv().is_some() {}
+        self.progress.poll();
+        let Self { fields, folder, progress, queue, wake, serial, selected } = self;
+        let mut open = None;
+        Text::new(tl!("Folder").to_string()).show(ui);
+        Text::new(folder.display().to_string()).show(ui);
+        let field = TextField::search(tl!("Search").to_string(), Bind::bound(&mut fields.query)).show(ui);
+        let enter = field.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        Checkbox::new(Bind::bound(&mut fields.subfolders)).label(tl!("Include subfolders").to_string()).show(ui);
+        Checkbox::new(Bind::bound(&mut fields.whole_words)).label(tl!("Whole words only").to_string()).show(ui);
+        Checkbox::new(Bind::bound(&mut fields.case_sensitive)).label(tl!("Case-sensitive").to_string()).show(ui);
+        let ready = !fields.query.trim().is_empty() && fields.query.trim().chars().count() <= folder_search::MAX_QUERY_CHARS;
+        Row::new().show(ui, |ui, _| {
+            if progress.job.is_some() {
+                if clicked(&Button::new(tl!("Stop").to_string()).show(ui)) {
+                    progress.stop();
+                }
+            } else if clicked(&Button::new(tl!("Search").to_string()).enabled(ready).show(ui)) || (ready && enter) {
+                let mut options = Options::new(folder.clone(), fields.query.clone());
+                options.subfolders = fields.subfolders;
+                options.whole_words = fields.whole_words;
+                options.case_sensitive = fields.case_sensitive;
+                *serial = serial.wrapping_add(1);
+                *selected = None;
+                progress.start(options, queue, wake.clone(), *serial);
+            }
+        });
+        if fields.query.trim().chars().count() > folder_search::MAX_QUERY_CHARS {
+            Text::new(tl!("Search text is too long.").to_string()).show(ui);
+        }
+        for line in progress.status() {
+            Text::new(line).show(ui);
+        }
+        egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
+            for (file_index, file) in progress.files.iter().enumerate() {
+                let name = file.path.display().to_string();
+                Text::new(name.clone()).show(ui);
+                for (match_index, hit) in file.matches.iter().enumerate() {
+                    let page = fmt(tl!("Page {label}"), &[("label", &hit.page.saturating_add(1).to_string())]);
+                    let label = format!("{name}, {page}: …{} {} {}…", hit.before, hit.text, hit.after);
+                    ui.push_id((file_index, match_index), |ui| {
+                        if clicked(&Button::new(label).show(ui)) && let Some(options) = &progress.searched_options {
+                            *selected = Some((file_index, match_index));
+                            open = Some(FolderHit {
+                                path: file.path.clone(),
+                                page: hit.page,
+                                start: hit.start,
+                                query: options.query.clone(),
+                                case_sensitive: options.case_sensitive,
+                                whole_words: options.whole_words,
+                            });
+                        }
+                    });
+                }
+            }
+            if !progress.skipped.is_empty() {
+                Text::new(fmt(tl!("Not searched: {n}"), &[("n", &progress.skipped.len().to_string())])).show(ui);
+                for file in progress.skipped.iter().take(MAX_SKIPPED_SHOWN) {
+                    Text::new(file.path.display().to_string()).show(ui);
+                    Text::new(reason(&file.reason)).show(ui);
+                }
+                if progress.skipped.len() > MAX_SKIPPED_SHOWN {
+                    Text::new(tl!("The rest are left out of this list.").to_string()).show(ui);
+                }
+            }
+        });
+        open
     }
 }
 
+struct FolderSearchDialog {
+    id: DialogId,
+    search: SharedSearch,
+}
+
 impl StackDialog for FolderSearchDialog {
-    type Result = (PathBuf, usize);
+    type Result = FolderHit;
 
     fn id(&self) -> DialogId {
         self.id
     }
 
     fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<Self::Result>> {
-        while self.queue.try_recv().is_some() {}
-        self.progress.poll();
-        let Self { fields, folder, progress, queue, wake, serial, .. } = self;
+        let mut search = self.search.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut selected = None;
+        let mut dummy = false;
         let close = FooterButton::new(tl!("Close").to_string(), DialogRole::Cancel);
-        let form = FormDialog::new(tl!("Search a folder").to_string(), Bind::bound(fields)).shaped(|d| d.roomy(true).buttons([close]));
-        let out = form.show(ui, |ui, _, fields| {
-            Text::new(tl!("Folder").to_string()).show(ui);
-            Text::new(folder.display().to_string()).show(ui);
-            let field = TextField::search(tl!("Search").to_string(), Bind::bound(&mut fields.query)).show(ui);
-            let enter = field.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            Checkbox::new(Bind::bound(&mut fields.subfolders)).label(tl!("Include subfolders").to_string()).show(ui);
-            Checkbox::new(Bind::bound(&mut fields.whole_words)).label(tl!("Whole words only").to_string()).show(ui);
-            Checkbox::new(Bind::bound(&mut fields.case_sensitive)).label(tl!("Case-sensitive").to_string()).show(ui);
-            let ready = !fields.query.trim().is_empty() && fields.query.trim().chars().count() <= folder_search::MAX_QUERY_CHARS;
-            Row::new().show(ui, |ui, _| {
-                if progress.job.is_some() {
-                    if clicked(&Button::new(tl!("Stop").to_string()).show(ui)) {
-                        progress.stop();
-                    }
-                } else if clicked(&Button::new(tl!("Search").to_string()).enabled(ready).show(ui)) || (ready && enter) {
-                    let mut options = Options::new(folder.clone(), fields.query.clone());
-                    options.subfolders = fields.subfolders;
-                    options.whole_words = fields.whole_words;
-                    options.case_sensitive = fields.case_sensitive;
-                    *serial = serial.wrapping_add(1);
-                    progress.start(options, queue, wake.clone(), *serial);
-                }
-            });
-            if fields.query.trim().chars().count() > folder_search::MAX_QUERY_CHARS {
-                Text::new(tl!("Search text is too long.").to_string()).show(ui);
-            }
-            for line in progress.status() {
-                Text::new(line).show(ui);
-            }
+        let form = FormDialog::new(tl!("Search a folder").to_string(), Bind::bound(&mut dummy)).shaped(|d| d.roomy(true).buttons([close]));
+        let out = form.show(ui, |ui, _, _| {
             let height = (ui.ctx().content_rect().height() - 320.0).clamp(100.0, 360.0);
-            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                for (file_index, file) in progress.files.iter().enumerate() {
-                    let name = file.path.display().to_string();
-                    Text::new(name.clone()).show(ui);
-                    for (match_index, hit) in file.matches.iter().enumerate() {
-                        let page = fmt(tl!("Page {label}"), &[("label", &hit.page.saturating_add(1).to_string())]);
-                        let label = format!("{name}, {page}: …{} {} {}…", hit.before, hit.text, hit.after);
-                        ui.push_id((file_index, match_index), |ui| {
-                            if clicked(&Button::new(label).show(ui)) {
-                                selected = Some((file.path.clone(), hit.page));
-                            }
-                        });
-                    }
-                }
-                if !progress.skipped.is_empty() {
-                    Text::new(fmt(tl!("Not searched: {n}"), &[("n", &progress.skipped.len().to_string())])).show(ui);
-                    for file in progress.skipped.iter().take(MAX_SKIPPED_SHOWN) {
-                        Text::new(file.path.display().to_string()).show(ui);
-                        Text::new(reason(&file.reason)).show(ui);
-                    }
-                    if progress.skipped.len() > MAX_SKIPPED_SHOWN {
-                        Text::new(tl!("The rest are left out of this list.").to_string()).show(ui);
-                    }
-                }
-            });
+            selected = search.draw(ui, height);
             true
         });
         if let Some(hit) = selected {
             return Some(DialogResult::Ok(hit));
         }
-        out.closed.map(|_| DialogResult::Cancel)
+        out.closed.map(|_| {
+            search.progress.stop();
+            DialogResult::Cancel
+        })
+    }
+}
+
+/// Draw the persistent folder scope next to the active PDF.
+pub(crate) fn show_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+    if clicked(&Button::new(tl!("Browse…").to_string()).show(ui)) {
+        app.choose_folder_search_directory();
+    }
+    let Some(search) = app.folder_search.clone() else { return };
+    let height = ui.available_height().max(100.0);
+    let hit = search.lock().unwrap_or_else(std::sync::PoisonError::into_inner).draw(ui, height);
+    if let Some(hit) = hit {
+        app.open_folder_search_hit(hit);
     }
 }
 
 impl PdfCraftApp {
-    /// Ask for the folder with the native picker; no document must be open.
+    /// Switch to the existing folder search, or choose its first folder.
     pub(crate) fn open_folder_search(&mut self) {
+        if self.folder_search.is_some() {
+            self.show_folder_search();
+        } else {
+            self.choose_folder_search_directory();
+        }
+    }
+
+    pub(crate) fn choose_folder_search_directory(&mut self) {
         let pick = PickRequest::folder("edit.search_folder").title(tl!("Search a folder"));
         self.pick_first(pick, None, |app, _, folder| {
             let wake = app.wake.clone();
             let queue = JobQueue::new(app.host.jobs_shared().clone(), wake.clone(), QueueOptions { lanes: 1, name: "folder-search", ..QueueOptions::default() });
-            crate::dialogs::host::open(app, FolderSearchDialog::new(folder, queue, wake));
+            app.stop_folder_search();
+            app.folder_search = Some(Arc::new(Mutex::new(FolderSearch::new(folder, queue, wake))));
+            app.show_folder_search();
         });
     }
 
+    fn show_folder_search(&mut self) {
+        self.folder_search_scope = true;
+        if self.active_ids().is_some() {
+            self.choose_right_panel(Some(crate::RightPanel::Search));
+        } else if let Some(search) = self.folder_search.clone() {
+            crate::dialogs::host::open(self, FolderSearchDialog { id: dialog_id("folder-search"), search });
+        }
+    }
+
+    pub(crate) fn stop_folder_search(&self) {
+        if let Some(search) = &self.folder_search {
+            search.lock().unwrap_or_else(std::sync::PoisonError::into_inner).progress.stop();
+        }
+    }
+
     pub(crate) fn folder_search_pass(&mut self) {
-        if let Some(DialogResult::Ok((path, page))) = self.dialogs.take::<FolderSearchDialog>() {
-            self.open_folder_search_hit(&path, page);
+        if let Some(answer) = self.dialogs.take::<FolderSearchDialog>() {
+            match answer {
+                DialogResult::Ok(hit) => self.open_folder_search_hit(hit),
+                DialogResult::Cancel => self.stop_folder_search(),
+                _ => self.stop_folder_search(),
+            }
+        }
+        self.finish_folder_search_hit();
+        let visible = self.dialogs.is_open::<FolderSearchDialog>()
+            || (self.folder_search_scope && self.active_ids().is_some() && self.right() == Some(crate::RightPanel::Search))
+            || self.pending_folder_hit.is_some();
+        if !visible {
+            self.stop_folder_search();
         }
     }
 }
