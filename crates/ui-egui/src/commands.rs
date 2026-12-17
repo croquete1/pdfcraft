@@ -351,6 +351,10 @@ impl PdfCraftApp {
         if spec.id == "edit.search_folder" && crate::agent_scope::confined() {
             return false;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if spec.id == "edit.advanced_search" && self.active_ids().is_none() {
+            return !crate::agent_scope::confined();
+        }
         // Undo and Redo act on the Combine files list while its tab shows.
         if self.combine_showing() && matches!(spec.needs, commands::Needs::Undo | commands::Needs::Redo) {
             return self.combine_can_undo(spec.needs == commands::Needs::Undo);
@@ -905,6 +909,9 @@ impl PdfCraftApp {
                     f.in_panel = true;
                     f.bar.open();
                     self.choose_right_panel(Some(crate::RightPanel::Search));
+                } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.open_folder_search();
                 }
             }
             "export.all_images" => crate::export_ui::open(self, ctx, crate::export_ui::ExportKind::AllImages),

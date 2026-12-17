@@ -49,7 +49,9 @@ impl Automation {
             Stop::TooManySlowFiles => "too_many_slow_files",
             Stop::TimeLimit => "time_limit",
         });
+        let complete = summary.stopped.is_none() && !summary.folder_cut_short && skipped.is_empty() && summary.searched == summary.found;
         Ok(json!({
+            "complete": complete,
             "found": summary.found,
             "searched": summary.searched,
             "files_with_matches": summary.files_with_matches,

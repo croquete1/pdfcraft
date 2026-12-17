@@ -29,6 +29,7 @@ fn a_search_reports_matches_by_file_with_pages_from_one_and_opens_nothing() {
     write(&dir.path().join("broken.pdf"), b"not a pdf");
     let mut auto = Automation::new().with_root(dir.path()).unwrap();
     let report = call(&mut auto, json!({ "path": ".", "query": "quick" }));
+    assert_eq!(report["complete"], false, "a damaged file makes the report incomplete");
     assert_eq!(report["found"], 4);
     assert_eq!(report["searched"], 3);
     assert_eq!(report["files_with_matches"], 2);
@@ -75,6 +76,18 @@ fn the_limit_ends_the_search_and_says_so() {
     let report = call(&mut auto, json!({ "path": ".", "query": "needle", "limit": 1 }));
     assert_eq!(report["matches"], 1);
     assert_eq!(report["stopped"], "match_limit");
+    assert_eq!(report["complete"], false);
+}
+
+#[test]
+fn an_exhausted_search_without_matches_is_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("a.pdf"), &pdf("unrelated"));
+    let mut auto = Automation::new().with_root(dir.path()).unwrap();
+    let report = call(&mut auto, json!({ "path": ".", "query": "needle" }));
+    assert_eq!(report["matches"], 0);
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["searched"], 1);
 }
 
 #[test]

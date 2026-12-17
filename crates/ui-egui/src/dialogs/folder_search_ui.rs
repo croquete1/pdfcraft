@@ -128,6 +128,9 @@ impl Progress {
     }
 
     fn status(&self) -> Vec<String> {
+        if self.job.as_ref().is_some_and(|job| job.cancel.load(Ordering::Relaxed)) {
+            return vec![tl!("Stopping…").to_string()];
+        }
         if self.job.is_some() {
             return vec![match &self.reading {
                 Some((index, name)) => fmt(
@@ -160,6 +163,13 @@ impl Progress {
         }
         if summary.folder_cut_short {
             lines.push(tl!("This folder is too large or too deep to search all of it.").to_string());
+        }
+        if summary.stopped.is_none() && !summary.folder_cut_short && self.skipped.is_empty() && summary.searched == summary.found {
+            if summary.matches == 0 {
+                lines.push(tl!("No results found.").to_string());
+            }
+        } else {
+            lines.push(tl!("Search incomplete.").to_string());
         }
         lines
     }
@@ -230,8 +240,8 @@ pub(crate) struct FolderSearch {
 }
 
 impl FolderSearch {
-    fn new(folder: PathBuf, queue: JobQueue<u64, ()>, wake: Wake) -> Self {
-        Self { folder, fields: Fields::default(), progress: Progress::default(), queue, wake, serial: 0, selected: None }
+    fn new(folder: PathBuf, fields: Fields, queue: JobQueue<u64, ()>, wake: Wake) -> Self {
+        Self { folder, fields, progress: Progress::default(), queue, wake, serial: 0, selected: None }
     }
 
     fn draw(&mut self, ui: &mut egui::Ui, max_height: f32) -> Option<FolderHit> {
@@ -388,13 +398,26 @@ impl PdfCraftApp {
         if self.picks_pending() {
             return;
         }
+        let fields = if let Some(search) = &self.folder_search {
+            search.lock().unwrap_or_else(std::sync::PoisonError::into_inner).fields.clone()
+        } else {
+            let mut fields = Fields::default();
+            if let Some((index, _)) = self.active_ids()
+                && let Some(find) = self.views[index].find.as_ref()
+            {
+                fields.query = find.query.clone();
+                fields.case_sensitive = find.options.match_case;
+                fields.whole_words = find.options.whole_word;
+            }
+            fields
+        };
         let pick = PickRequest::folder("edit.search_folder").title(tl!("Search a folder").to_string());
-        self.pick_first(pick, None, |app, _, folder| {
+        self.pick_first(pick, None, move |app, _, folder| {
             let wake = app.wake.clone();
             let queue = JobQueue::new(app.host.jobs_shared().clone(), wake.clone(), QueueOptions { lanes: 1, name: "folder-search", ..QueueOptions::default() });
             app.stop_folder_search();
             app.pending_folder_hit = None;
-            app.folder_search = Some(Arc::new(Mutex::new(FolderSearch::new(folder, queue, wake))));
+            app.folder_search = Some(Arc::new(Mutex::new(FolderSearch::new(folder, fields, queue, wake))));
             app.show_folder_search();
         });
     }
@@ -403,7 +426,7 @@ impl PdfCraftApp {
         self.folder_search_scope = true;
         if self.active_ids().is_some() {
             self.choose_right_panel(Some(crate::RightPanel::Search));
-        } else if let Some(search) = self.folder_search.clone() {
+        } else if !self.dialogs.is_open::<FolderSearchDialog>() && let Some(search) = self.folder_search.clone() {
             crate::dialogs::host::open(self, FolderSearchDialog { id: dialog_id("folder-search"), search });
         }
     }
@@ -443,6 +466,15 @@ mod tests {
         crate::agent_scope::confine(Some(&guard), || app.open_folder_search());
         assert!(!app.picks_pending());
         assert!(app.folder_search.is_none());
+    }
+
+    #[test]
+    fn native_advanced_search_is_available_without_an_open_document() {
+        let app = PdfCraftApp::for_unit_tests();
+        let spec = pdfcraft_engine::commands::command("edit.advanced_search").unwrap();
+        assert!(app.command_enabled(spec));
+        let guard = crate::agent_scope::deny_all();
+        crate::agent_scope::confine(Some(&guard), || assert!(!app.command_enabled(spec)));
     }
 
     #[test]
