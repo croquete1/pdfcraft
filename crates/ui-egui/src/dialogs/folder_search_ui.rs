@@ -48,7 +48,7 @@ struct Job {
     cancel: Arc<AtomicBool>,
 }
 
-/// The scan's progress belongs to the dialog, not to an open document.
+/// The scan's progress belongs to the shared search session, not to an open document.
 #[derive(Default)]
 struct Progress {
     job: Option<Job>,
@@ -233,6 +233,10 @@ impl FolderSearch {
     }
 
     fn draw(&mut self, ui: &mut egui::Ui, max_height: f32) -> Option<FolderHit> {
+        if crate::agent_scope::confined() {
+            Text::new(tl!("Use the folder_search tool for agent searches.").to_string()).show(ui);
+            return None;
+        }
         while self.queue.try_recv().is_some() {}
         self.progress.poll();
         let Self { fields, folder, progress, queue, wake, serial, selected } = self;
@@ -274,6 +278,11 @@ impl FolderSearch {
                     let page = fmt(tl!("Page {label}"), &[("label", &hit.page.saturating_add(1).to_string())]);
                     let label = format!("{name}, {page}: …{} {} {}…", hit.before, hit.text, hit.after);
                     ui.push_id((file_index, match_index), |ui| {
+                        let label = if *selected == Some((file_index, match_index)) {
+                            fmt(tl!("Selected: {result}"), &[("result", &label)])
+                        } else {
+                            label
+                        };
                         if clicked(&Button::new(label).show(ui)) && let Some(options) = &progress.searched_options {
                             *selected = Some((file_index, match_index));
                             open = Some(FolderHit {
@@ -342,7 +351,7 @@ pub(crate) fn show_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         app.choose_folder_search_directory();
     }
     let Some(search) = app.folder_search.clone() else { return };
-    let height = ui.available_height().max(100.0);
+    let height = (ui.available_height() - 230.0).max(64.0);
     let hit = search.lock().unwrap_or_else(std::sync::PoisonError::into_inner).draw(ui, height);
     if let Some(hit) = hit {
         app.open_folder_search_hit(hit);
@@ -352,6 +361,10 @@ pub(crate) fn show_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
 impl PdfCraftApp {
     /// Switch to the existing folder search, or choose its first folder.
     pub(crate) fn open_folder_search(&mut self) {
+        if crate::agent_scope::confined() {
+            self.notify_tr("Use the folder_search tool for agent searches.");
+            return;
+        }
         if self.folder_search.is_some() {
             self.show_folder_search();
         } else {
@@ -360,11 +373,19 @@ impl PdfCraftApp {
     }
 
     pub(crate) fn choose_folder_search_directory(&mut self) {
+        if crate::agent_scope::confined() {
+            self.notify_tr("Use the folder_search tool for agent searches.");
+            return;
+        }
+        if self.picks_pending() {
+            return;
+        }
         let pick = PickRequest::folder("edit.search_folder").title(tl!("Search a folder"));
         self.pick_first(pick, None, |app, _, folder| {
             let wake = app.wake.clone();
             let queue = JobQueue::new(app.host.jobs_shared().clone(), wake.clone(), QueueOptions { lanes: 1, name: "folder-search", ..QueueOptions::default() });
             app.stop_folder_search();
+            app.pending_folder_hit = None;
             app.folder_search = Some(Arc::new(Mutex::new(FolderSearch::new(folder, queue, wake))));
             app.show_folder_search();
         });
@@ -406,6 +427,15 @@ impl PdfCraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_confined_agent_cannot_start_a_folder_picker() {
+        let mut app = PdfCraftApp::for_unit_tests();
+        let guard = crate::agent_scope::deny_all();
+        crate::agent_scope::confine(Some(&guard), || app.open_folder_search());
+        assert!(!app.picks_pending());
+        assert!(app.folder_search.is_none());
+    }
 
     #[test]
     fn closing_progress_cancels_the_search() {

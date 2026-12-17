@@ -941,6 +941,11 @@ impl PdfCraftApp {
     /// Open the physical page through the normal asynchronous opener, keeping the search beside it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open_folder_search_hit(&mut self, hit: crate::dialogs::folder_search_ui::FolderHit) {
+        if crate::agent_scope::confined() {
+            self.notify_tr("Use the folder_search tool for agent searches.");
+            return;
+        }
+        self.pending_folder_hit = None;
         let Some(path) = hit.path.to_str() else {
             self.notify_tr("This file name cannot be represented as text.");
             return;
@@ -974,7 +979,10 @@ impl PdfCraftApp {
         if self.active != Some(index) {
             return;
         }
-        if self.folder_search_scope && self.right() != Some(crate::RightPanel::Search) {
+        if !self.folder_search_scope {
+            return;
+        }
+        if self.right() != Some(crate::RightPanel::Search) {
             self.choose_right_panel(Some(crate::RightPanel::Search));
         }
         let Some(view) = self.views.get_mut(index) else { return };

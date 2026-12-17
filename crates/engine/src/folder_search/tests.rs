@@ -159,6 +159,18 @@ fn matches_come_by_file_and_page_with_the_text_around_them() {
 }
 
 #[test]
+fn repeated_matches_keep_distinct_glyph_offsets() {
+    let folder = Folder::new();
+    folder.write("a.pdf", &pdf(&["needle needle"]));
+    let found = run(&Options::new(&folder.0, "needle"));
+    let matches = &found.files[0].matches;
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0].page, matches[1].page);
+    assert!(matches[1].start > matches[0].start);
+    assert_eq!(matches[0].text, matches[1].text);
+}
+
+#[test]
 fn a_query_is_trimmed_and_its_options_apply() {
     let folder = Folder::new();
     folder.write("a.pdf", &pdf(&["Cat Cat category"]));

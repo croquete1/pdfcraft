@@ -57,10 +57,19 @@ pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
     let result = PanelResult::default();
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use craft::ui::{buttons::Button, contract::clicked};
-        Text::new(tl!("Look in").to_string()).show(ui);
-        Row::new().show(ui, |ui, _| {
-            if clicked(&Button::new(tl!("This document").to_string()).enabled(app.folder_search_scope).show(ui)) {
+        use craft::ui::choice::{Radio, RadioGroup};
+        let previous = app.folder_search_scope;
+        let mut scope = previous;
+        RadioGroup::new(tl!("Look in").to_string(), Bind::bound(&mut scope)).show(ui, |ui, _| {
+            Row::new().show(ui, |ui, _| {
+                Radio::new(false).label(tl!("This document").to_string()).show(ui);
+                Radio::new(true).label(tl!("A folder").to_string()).show(ui);
+            });
+        });
+        if scope != previous {
+            if scope {
+                app.execute(ui.ctx(), "edit.search_folder");
+            } else {
                 app.folder_search_scope = false;
                 app.pending_folder_hit = None;
                 app.stop_folder_search();
@@ -70,10 +79,7 @@ pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
                     find.bar.open();
                 }
             }
-            if clicked(&Button::new(tl!("A folder").to_string()).enabled(!app.folder_search_scope).show(ui)) {
-                app.execute(ui.ctx(), "edit.search_folder");
-            }
-        });
+        }
         if app.folder_search_scope {
             crate::dialogs::folder_search_ui::show_panel(app, ui);
             return result;
