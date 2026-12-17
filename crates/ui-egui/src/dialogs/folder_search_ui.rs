@@ -414,7 +414,8 @@ impl PdfCraftApp {
         let pick = PickRequest::folder("edit.search_folder").title(tl!("Search a folder").to_string());
         self.pick_first(pick, None, move |app, _, folder| {
             let wake = app.wake.clone();
-            let queue = JobQueue::new(app.host.jobs_shared().clone(), wake.clone(), QueueOptions { lanes: 1, name: "folder-search", ..QueueOptions::default() });
+            let queue =
+                JobQueue::new(app.host.jobs_shared().clone(), wake.clone(), QueueOptions { lanes: 1, name: "folder-search", ..QueueOptions::default() });
             app.stop_folder_search();
             app.pending_folder_hit = None;
             app.folder_search = Some(Arc::new(Mutex::new(FolderSearch::new(folder, fields, queue, wake))));
@@ -442,7 +443,6 @@ impl PdfCraftApp {
             match answer {
                 DialogResult::Ok(hit) => self.open_folder_search_hit(hit),
                 DialogResult::Cancel => self.stop_folder_search(),
-                _ => self.stop_folder_search(),
             }
         }
         self.finish_folder_search_hit();
@@ -484,8 +484,7 @@ mod tests {
     fn closing_progress_cancels_the_search() {
         let (_sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut progress = Progress::default();
-        progress.job = Some(Job { receiver, cancel: cancel.clone() });
+        let progress = Progress { job: Some(Job { receiver, cancel: cancel.clone() }), ..Progress::default() };
         drop(progress);
         assert!(cancel.load(Ordering::Relaxed));
     }
@@ -494,8 +493,7 @@ mod tests {
     fn results_and_failure_are_visible_as_the_worker_reports_them() {
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut progress = Progress::default();
-        progress.job = Some(Job { receiver, cancel });
+        let mut progress = Progress { job: Some(Job { receiver, cancel }), ..Progress::default() };
         sender.send(Message::Event(Event::Found(2))).unwrap();
         sender.send(Message::Event(Event::Matches(FileMatches { path: "a.pdf".into(), matches: Vec::new() }))).unwrap();
         progress.poll();
