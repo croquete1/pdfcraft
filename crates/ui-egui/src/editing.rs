@@ -230,6 +230,12 @@ impl PdfCraftApp {
         let deletion = self.session.get(id).zip(self.views.get(i)).and_then(|(doc, view)| view.deletion_history.before_step(doc, undo));
         // Read navigation before document_changed clears its queued destination.
         let restore_on_page = deletion.as_ref().zip(self.views.get(i)).is_some_and(|(selection, view)| selection.on_current_page(view));
+        // Keep a live added selection only if the same content stream survives the step.
+        let live_added = if deletion.is_none() {
+            self.session.get(id).zip(self.views.get(i)).and_then(|(doc, view)| deletion_selection::AddedSelection::capture(doc, view))
+        } else {
+            None
+        };
         let content_active = crate::content_ui::is_active(self);
         let result = if undo { self.session.undo(id) } else { self.session.redo(id) };
         match result {
@@ -239,11 +245,10 @@ impl PdfCraftApp {
                 {
                     view.document_changed(&doc.info);
                     view.objects.history_changed();
-                    if deletion.is_some() {
-                        view.content.cancel_pointer_gesture();
-                        view.content.selected = None;
-                        view.content.select_added = None;
-                    }
+                    // Pointer grabs and queued selection indices refer to the old inventory.
+                    view.content.cancel_pointer_gesture();
+                    view.content.select_added = None;
+                    view.content.selected = live_added.and_then(|selection| selection.resolve(doc));
                     view.deletion_history.prune(doc);
                     if let Some(selection) = deletion.filter(|_| undo && restore_on_page) {
                         selection.restore(view, doc, self.quick_tool, content_active);

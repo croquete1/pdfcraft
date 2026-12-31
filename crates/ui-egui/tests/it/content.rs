@@ -1104,6 +1104,150 @@ fn repeated_added_text_deletions_restore_after_same_kind_index_reuse() {
     assert_eq!(texts(&h), ["Second"], "the earlier item is selected after same-kind index reuse");
 }
 
+/// Revert replaces the working inventory. A restored selection must not act on a saved item
+/// that happens to occupy its old slot.
+#[test]
+fn revert_clears_a_restored_added_selection_before_delete() {
+    for queued_selection in [false, true] {
+        let mut h = harness();
+        add_text_with_ui(&mut h, "Saved A", 40.0, 300.0);
+        add_text_with_ui(&mut h, "Saved B", 170.0, 200.0);
+        let id = h.state().views[0].id;
+        let bytes = h.state().session.save_bytes(id).unwrap();
+        h.state_mut().session.mark_saved(id, bytes, None).unwrap();
+        h.run_steps(3);
+
+        select_added_by_drag(&mut h, 0);
+        h.key_press(egui::Key::Delete);
+        h.run_steps(4);
+        assert_eq!(texts(&h), ["Saved B"]);
+        select_added_by_drag(&mut h, 0);
+        h.key_press(egui::Key::Delete);
+        h.run_steps(4);
+        assert!(added(&h).is_empty());
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(4);
+        assert_eq!(texts(&h), ["Saved B"]);
+        assert_content_delete_ready(&h, 0);
+
+        // A queued selection from the old working inventory must not be replayed either.
+        if queued_selection {
+            h.state_mut().views[0].content.select_added = Some((0, 0));
+        }
+        // Revert is the confirmed action.
+        h.state_mut().revert_active();
+        h.run_steps(4);
+        assert_eq!(texts(&h), ["Saved A", "Saved B"]);
+        h.key_press(egui::Key::Delete);
+        h.run_steps(4);
+        assert_eq!(texts(&h), ["Saved A", "Saved B"], "Delete must not act on A through B's stale address");
+        assert_eq!(h.state().views[0].content.selected, None);
+    }
+}
+
+/// Undo of a different (mixed) edit can replace the selected stream at the same index.
+/// An identical-looking replacement is a different object too.
+#[test]
+fn undoing_a_mixed_replacement_does_not_delete_the_original_added_stream() {
+    use pdfcraft_engine::{AddedContent, Edit};
+
+    for replacement in ["B", "A"] {
+        let mut h = harness();
+        add_text_with_ui(&mut h, "Unrelated", 35.0, 330.0);
+        add_text_with_ui(&mut h, "A", 40.0, 300.0);
+        let original = added(&h);
+        let AddedContent::Text(mut text) = original[1].content.clone() else { panic!("expected text") };
+        text.text = replacement.into();
+        assert!(h.state_mut().apply_edit(Edit::Batch {
+            label: "Replace added item".into(),
+            edits: vec![Edit::DeleteContent { page: 0, index: 1 }, Edit::AddText { page: 0, text }],
+        }));
+        h.run_steps(4);
+        let new = added(&h);
+        assert_eq!(new.len(), 2);
+        assert_ne!(new[1].obj, original[1].obj, "a newly created stream is not the original");
+        // Apply the deletion through the normal shell edit path, without adding a Move step.
+        assert!(h.state_mut().apply_edit(Edit::DeleteContent { page: 0, index: 1 }));
+        h.run_steps(4);
+        assert_eq!(added(&h), vec![original[0].clone()]);
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(4);
+        assert_eq!(added(&h)[1].obj, new[1].obj);
+        assert_content_delete_ready(&h, 1);
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(4);
+        assert_eq!(added(&h), original);
+        h.key_press(egui::Key::Delete);
+        h.run_steps(4);
+        assert_eq!(added(&h), original, "the original and unrelated streams survive Delete without reselection");
+        assert_eq!(h.state().views[0].content.selected, None);
+    }
+}
+
+/// Redo of a replacing batch must not retarget a live selection to its new stream.
+#[test]
+fn redoing_a_mixed_replacement_does_not_delete_the_new_added_stream() {
+    use pdfcraft_engine::{AddedContent, Edit};
+
+    let mut h = harness();
+    add_text_with_ui(&mut h, "Unrelated", 35.0, 330.0);
+    add_text_with_ui(&mut h, "A", 40.0, 300.0);
+    let initial = added(&h);
+    let AddedContent::Text(mut text) = initial[1].content.clone() else { panic!("expected text") };
+    text.text = "B".into();
+    assert!(h.state_mut().apply_edit(Edit::Batch {
+        label: "Replace added item".into(),
+        edits: vec![Edit::DeleteContent { page: 0, index: 1 }, Edit::AddText { page: 0, text }],
+    }));
+    h.run_steps(4);
+    let replacement = added(&h);
+    assert_eq!(texts(&h), ["Unrelated", "B"]);
+    assert_ne!(replacement[1].obj, initial[1].obj);
+
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(4);
+    assert_eq!(added(&h), initial);
+    // Select A without committing an edit, so the Redo branch remains available.
+    h.state_mut().views[0].content.selected = Some((0, 1));
+    assert_content_delete_ready(&h, 1);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+    h.run_steps(4);
+    assert_eq!(added(&h), replacement);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(4);
+    assert_eq!(added(&h), replacement, "Redo must not let Delete act on the replacement or unrelated item");
+    assert_eq!(h.state().views[0].content.selected, None);
+}
+
+/// A surviving selection must follow its stream when a mixed edit changes its index.
+#[test]
+fn undoing_a_mixed_edit_preserves_the_surviving_added_stream_selection() {
+    use pdfcraft_engine::Edit;
+
+    let mut h = harness();
+    add_text_with_ui(&mut h, "A", 40.0, 300.0);
+    add_text_with_ui(&mut h, "B", 170.0, 200.0);
+    let original = added(&h);
+    assert!(h.state_mut().apply_edit(Edit::Batch {
+        label: "Delete and edit title".into(),
+        edits: vec![Edit::DeleteContent { page: 0, index: 0 }, Edit::SetInfo { key: "Title".into(), value: "New title".into() }],
+    }));
+    h.run_steps(4);
+    assert_eq!(added(&h), vec![original[1].clone()]);
+    // Select B without adding another history step.
+    h.state_mut().views[0].content.selected = Some((0, 0));
+    assert_content_delete_ready(&h, 0);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(4);
+    assert_eq!(added(&h), original);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(4);
+    assert_eq!(added(&h), vec![original[0].clone()], "Delete still acts on B, not the restored A at its old index");
+}
+
 #[test]
 fn branching_after_undo_discards_the_old_delete_redo() {
     let mut h = harness();

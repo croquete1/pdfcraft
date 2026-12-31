@@ -48,6 +48,13 @@ impl PdfCraftApp {
                 {
                     let view = &mut self.views[i];
                     view.document_changed(&d.info);
+                    // Revert replaces the working inventory. Even a matching index or object
+                    // reference cannot establish identity across this reset.
+                    view.content.cancel_pointer_gesture();
+                    view.content.selected = None;
+                    view.content.select_added = None;
+                    view.objects.history_changed();
+                    view.deletion_history.prune(d);
                     // Revert discards this source's uncommitted typing as well as model edits.
                     // Otherwise a later Save could write a rejected draft back into the file.
                     view.forms.focus = None;

@@ -1,5 +1,6 @@
 //! Object selections restored by undoing the exact deletion that removed them.
 
+use pdfcraft_cos::ObjRef;
 use pdfcraft_engine::{Document, Edit, HistoryStepId, ImageEdit, MAX_MOVE_OBJECTS, ObjectKind, ObjectTarget};
 
 use crate::{DocView, QuickTool};
@@ -14,6 +15,34 @@ pub(super) struct Selection {
     page: usize,
     targets: Vec<ObjectTarget>,
     added: bool,
+}
+
+/// The identity of a live added selection across adjacent history snapshots. An index alone
+/// cannot distinguish a surviving stream from a different stream that takes its old slot.
+pub(super) struct AddedSelection {
+    page: usize,
+    obj: ObjRef,
+}
+
+impl AddedSelection {
+    pub(super) fn capture(doc: &Document, view: &DocView) -> Option<Self> {
+        let (page, index) = view.content.selected?;
+        let added = doc.added();
+        let obj = added.iter().filter(|item| item.page == page).nth(index)?.obj;
+        // A shared content stream is not an unambiguous selection identity.
+        (added.iter().filter(|item| item.obj == obj).take(2).count() == 1).then_some(Self { page, obj })
+    }
+
+    pub(super) fn resolve(self, doc: &Document) -> Option<(usize, usize)> {
+        let added = doc.added();
+        let mut matches = added.iter().filter(|item| item.obj == self.obj);
+        let item = matches.next()?;
+        if item.page != self.page || matches.next().is_some() {
+            return None;
+        }
+        let index = added.iter().filter(|item| item.page == self.page).position(|item| item.obj == self.obj)?;
+        Some((self.page, index))
+    }
 }
 
 impl DeletionHistory {
