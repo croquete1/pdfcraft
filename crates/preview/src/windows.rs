@@ -43,10 +43,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::Shell::PropertiesSystem::{IInitializeWithStream, IInitializeWithStream_Impl};
 use windows::Win32::UI::Shell::{IPreviewHandler, IPreviewHandler_Impl, IPreviewHandlerFrame};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, IDC_ARROW, KillTimer, LoadCursorW, MSG, MoveWindow,
-    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW, SetParent, SetTimer, SetWindowTextW, TranslateMessage, WM_APP, WM_ERASEBKGND,
-    WM_KEYFIRST, WM_KEYLAST, WM_KILLFOCUS, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY,
-    WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GUITHREADINFO, GetClientRect, GetGUIThreadInfo, GetMessageW, IDC_ARROW,
+    KillTimer, LoadCursorW, MSG, MoveWindow, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW, SetParent, SetTimer, SetWindowTextW,
+    TranslateMessage, WM_APP, WM_ERASEBKGND, WM_KEYFIRST, WM_KEYLAST, WM_KILLFOCUS, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_TIMER, WNDCLASSW,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY, WS_VISIBLE,
 };
 use windows_core::{AgileReference, BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, implement, w};
 
@@ -81,8 +81,15 @@ struct Handler {
     shown: Mutex<bool>,
     /// Stops the rendering of the preview being shown; a new flag for every DoPreview.
     cancelled: Mutex<Arc<AtomicBool>>,
-    /// The host's frame, offered the keystrokes the preview gets (Tab moves focus back out).
-    frame: Mutex<Option<AgileReference<IPreviewHandlerFrame>>>,
+    /// The assigned site and its optional frame, shared with the pane even when SetSite changes.
+    site: Arc<Mutex<Option<HostSite>>>,
+}
+
+/// The site is not required to implement IPreviewHandlerFrame. Both references are agile so COM
+/// calls from the preview thread use the correct apartment, and replacement updates both at once.
+struct HostSite {
+    unknown: AgileReference<IUnknown>,
+    frame: Option<AgileReference<IPreviewHandlerFrame>>,
 }
 
 impl Default for Handler {
@@ -96,7 +103,7 @@ impl Default for Handler {
             pane: Arc::default(),
             shown: Mutex::default(),
             cancelled: Mutex::default(),
-            frame: Mutex::default(),
+            site: Arc::default(),
         }
     }
 }
@@ -118,7 +125,7 @@ enum Command {
         rect: RECT,
         bytes: Arc<Vec<u8>>,
         pane: Arc<Mutex<Option<isize>>>,
-        frame: Option<AgileReference<IPreviewHandlerFrame>>,
+        site: Arc<Mutex<Option<HostSite>>>,
         cancelled: Arc<AtomicBool>,
     },
     Resize {
@@ -137,12 +144,19 @@ enum Command {
     Close {
         id: u64,
     },
+    #[cfg(test)]
+    ProbeFocus {
+        clear: bool,
+        result: Sender<isize>,
+    },
 }
 
 impl Command {
     fn id(&self) -> u64 {
         match self {
             Self::Show { id, .. } | Self::Resize { id, .. } | Self::Reparent { id, .. } | Self::Focus { id } | Self::Close { id } => *id,
+            #[cfg(test)]
+            Self::ProbeFocus { .. } => 0,
         }
     }
 }
@@ -174,7 +188,19 @@ fn send(command: Command) -> windows_core::Result<()> {
     unsafe { PostThreadMessageW(thread.thread_id, RUN_COMMANDS, WPARAM(0), LPARAM(0)) }
 }
 
+#[cfg(test)]
+static TEST_DESKTOP: OnceLock<usize> = OnceLock::new();
+
 fn run_preview_thread(inbox: &Receiver<Command>, ready: &Sender<u32>) {
+    // The focus regression runs in an isolated child process on a private, never displayed desktop.
+    #[cfg(test)]
+    if let Some(desktop) = TEST_DESKTOP.get() {
+        use windows::Win32::System::StationsAndDesktops::{HDESK, SetThreadDesktop};
+        // SAFETY: the test process owns this desktop until it exits; this thread has no windows yet.
+        if unsafe { SetThreadDesktop(HDESK(*desktop as *mut c_void)) }.is_err() {
+            return;
+        }
+    }
     let mut msg = MSG::default();
     // SAFETY: PeekMessage creates this thread's message queue; GetCurrentThreadId has no inputs;
     // COM is initialised on this thread, which calls the host's frame through a proxy.
@@ -212,7 +238,9 @@ fn run_preview_thread(inbox: &Receiver<Command>, ready: &Sender<u32>) {
 /// else sees it, as a low-integrity handler must ("Building Preview Handlers"): that is how Tab
 /// moves the focus back out of the preview. True when the host took the key.
 fn host_took_key(msg: &MSG) -> bool {
-    let Some(frame) = PANES.with(|p| p.borrow().get(&pane_key(msg.hwnd)).and_then(|s| s.frame.clone())) else { return false };
+    let Some(site) = PANES.with(|p| p.borrow().get(&pane_key(msg.hwnd)).map(|s| s.site.clone())) else { return false };
+    let frame = site.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|site| site.frame.clone());
+    let Some(frame) = frame else { return false };
     let Ok(frame) = frame.resolve() else { return false };
     // SAFETY: a live proxy to the host's frame and a valid MSG. The call goes through the vtable
     // because the generated wrapper folds S_FALSE (not taken) into Ok.
@@ -229,13 +257,13 @@ fn run_commands(inbox: &Receiver<Command>, panes: &mut HashMap<u64, HWND>) {
             continue;
         }
         match command {
-            Command::Show { id, host, rect, bytes, pane, frame, cancelled } => {
+            Command::Show { id, host, rect, bytes, pane, site, cancelled } => {
                 if let Some(old) = panes.remove(id) {
                     destroy_pane(old);
                 }
                 // On failure the pane stays blank; the host has already returned from DoPreview.
                 let state =
-                    PaneState { host: *host, bytes: bytes.clone(), page: None, failed: false, frame: frame.clone(), cancelled: cancelled.clone() };
+                    PaneState { host: *host, bytes: bytes.clone(), page: None, failed: false, site: site.clone(), cancelled: cancelled.clone() };
                 if let Ok(created) = create_pane(state, *rect, pane) {
                     panes.insert(*id, created);
                 }
@@ -263,6 +291,17 @@ fn run_commands(inbox: &Receiver<Command>, panes: &mut HashMap<u64, HWND>) {
                     destroy_pane(pane);
                 }
             }
+            #[cfg(test)]
+            Command::ProbeFocus { clear, result } => {
+                // SAFETY: this is the preview thread, which owns the tested windows.
+                let focus = unsafe {
+                    if *clear {
+                        let _ = SetFocus(None);
+                    }
+                    GetFocus()
+                };
+                let _ = result.send(pane_key(focus));
+            }
         }
     }
 }
@@ -275,7 +314,7 @@ struct PaneState {
     page: Option<Arc<PreviewBitmap>>,
     /// The page could not be drawn: the pane shows [`NO_PREVIEW`] unless it has an earlier page.
     failed: bool,
-    frame: Option<AgileReference<IPreviewHandlerFrame>>,
+    site: Arc<Mutex<Option<HostSite>>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -310,8 +349,8 @@ fn register_pane_class() -> windows_core::Result<()> {
 }
 
 /// Creates a preview window in `state.host` (on the preview thread) and renders the page if it has a size.
-/// `slot` receives the window as soon as it exists, before the page is rendered, so QueryFocus
-/// reports it while rendering is under way.
+/// `slot` receives the window as soon as it exists, before the page is rendered, so GetWindow
+/// can return it while rendering is under way.
 fn create_pane(state: PaneState, mut rect: RECT, slot: &Mutex<Option<isize>>) -> windows_core::Result<HWND> {
     let host = HWND(state.host as *mut c_void);
     if rect_size(&rect).is_err() {
@@ -528,10 +567,19 @@ impl IInitializeWithStream_Impl for Handler_Impl {
 
 impl IObjectWithSite_Impl for Handler_Impl {
     fn SetSite(&self, punksite: Ref<IUnknown>) -> windows_core::Result<()> {
-        // The site is the host's frame; kept agile, since the preview thread offers it the keys.
-        let frame = punksite.as_ref().and_then(|site| site.cast::<IPreviewHandlerFrame>().ok()).and_then(|f| AgileReference::new(&f).ok());
-        *self.frame.lock().unwrap_or_else(|p| p.into_inner()) = frame;
-        Ok(())
+        guarded(|| {
+            let site = match punksite.as_ref() {
+                Some(site) => Some(HostSite {
+                    unknown: AgileReference::new(site)?,
+                    frame: site.cast::<IPreviewHandlerFrame>().ok().and_then(|frame| AgileReference::new(&frame).ok()),
+                }),
+                None => None,
+            };
+            // Release the former site outside the mutex: COM can call back into the handler.
+            let previous = std::mem::replace(&mut *self.site.lock().unwrap_or_else(|p| p.into_inner()), site);
+            drop(previous);
+            Ok(())
+        })
     }
 
     fn GetSite(&self, riid: *const GUID, ppvsite: *mut *mut c_void) -> windows_core::Result<()> {
@@ -545,13 +593,19 @@ impl IObjectWithSite_Impl for Handler_Impl {
         if riid.is_null() {
             return Err(E_POINTER.into());
         }
-        // Only a site that is a frame is kept; without one there is no site to give (E_FAIL).
-        let frame = self.frame.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|f| f.resolve().ok());
-        match frame {
+        guarded(|| {
+            // Do not hold the site lock across a COM call (including resolving its agile reference).
+            let site = self
+                .site
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map(|site| site.unknown.clone())
+                .ok_or(windows_core::Error::from(E_FAIL))?;
+            let site = site.resolve()?;
             // SAFETY: non-null `riid` and `ppvsite` from the caller, as QueryInterface takes them.
-            Some(frame) => unsafe { frame.query(riid, ppvsite) }.ok(),
-            None => Err(E_FAIL.into()),
-        }
+            unsafe { site.query(riid, ppvsite) }.ok()
+        })
     }
 }
 
@@ -641,10 +695,10 @@ impl IPreviewHandler_Impl for Handler_Impl {
             }
             let host = self.host.lock().unwrap_or_else(|p| p.into_inner()).ok_or(windows_core::Error::from(E_FAIL))?;
             let rect = *self.rect.lock().unwrap_or_else(|p| p.into_inner());
-            let frame = self.frame.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let site = self.site.clone();
             let cancelled = Arc::new(AtomicBool::new(false));
             std::mem::replace(&mut *self.cancelled.lock().unwrap_or_else(|p| p.into_inner()), cancelled.clone()).store(true, Ordering::Release);
-            send(Command::Show { id: self.id, host, rect, bytes, pane: self.pane.clone(), frame, cancelled })?;
+            send(Command::Show { id: self.id, host, rect, bytes, pane: self.pane.clone(), site, cancelled })?;
             *self.shown.lock().unwrap_or_else(|p| p.into_inner()) = true;
             Ok(())
         })
@@ -665,7 +719,19 @@ impl IPreviewHandler_Impl for Handler_Impl {
     }
 
     fn QueryFocus(&self) -> windows_core::Result<HWND> {
-        guarded(|| self.pane.lock().unwrap_or_else(|p| p.into_inner()).map(|p| HWND(p as *mut c_void)).ok_or(E_FAIL.into()))
+        guarded(|| {
+            if self.pane.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
+                return Ok(HWND::default());
+            }
+            let thread = preview_thread().ok_or(windows_core::Error::from(E_FAIL))?;
+            // GetFocus on this COM caller's thread would query the wrong queue. Windows documents
+            // GetGUIThreadInfo as the equivalent query for another GUI thread. It also avoids
+            // waiting for this preview thread while a page is rendering or a host callback runs.
+            let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+            // SAFETY: the preview thread has a message queue; info is writable and sized correctly.
+            unsafe { GetGUIThreadInfo(thread.thread_id, &mut info) }?;
+            Ok(info.hwndFocus)
+        })
     }
 
     fn TranslateAccelerator(&self, _pmsg: *const MSG) -> windows_core::Result<()> {
@@ -962,10 +1028,11 @@ mod tests {
             preview.SetWindow(host, &RECT { left: 0, top: 0, right: 320, bottom: 240 }).unwrap();
             assert!(child_of(host).is_none(), "no window before the preview is shown");
             preview.DoPreview().unwrap();
-            assert!(wait_until(|| child_of(host).is_some() && preview.QueryFocus().is_ok()), "the preview's own window appears inside the host");
+            let window: IOleWindow = preview.cast().unwrap();
+            assert!(wait_until(|| child_of(host).is_some() && window.GetWindow().is_ok()), "the preview's own window appears inside the host");
             let pane = child_of(host).unwrap();
             assert_ne!(GetWindowThreadProcessId(pane, None), GetCurrentThreadId(), "the window belongs to the preview thread");
-            assert_eq!(preview.QueryFocus().unwrap(), pane);
+            assert_eq!(window.GetWindow().unwrap(), pane);
             preview.Unload().unwrap();
             assert!(wait_until(|| child_of(host).is_none()), "the preview's window is gone after Unload");
             DestroyWindow(host).unwrap();
@@ -1007,6 +1074,154 @@ mod tests {
         }
     }
 
+    /// Sample GetFocus on the window-owning thread independently of the COM QueryFocus method.
+    fn probe_focus(clear: bool) -> HWND {
+        let (result, answer) = channel();
+        send(Command::ProbeFocus { clear, result }).unwrap();
+        let mut focus = None;
+        assert!(
+            wait_until(|| {
+                focus = answer.try_recv().ok();
+                focus.is_some()
+            }),
+            "preview thread answered the focus probe"
+        );
+        HWND(focus.unwrap() as *mut c_void)
+    }
+
+    /// Real focus needs ordinary windows, not message-only windows. Run in a fresh process and
+    /// private desktop so focusing a test pane cannot interfere with the user's desktop or with
+    /// other tests sharing the process-wide preview thread. No desktop switch is performed.
+    #[test]
+    fn query_focus_tracks_the_actual_preview_thread_focus() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command as ProcessCommand, Stdio};
+        use windows::Win32::System::StationsAndDesktops::{
+            CreateDesktopW, DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, SetThreadDesktop,
+        };
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        const CHILD: &str = "PDFCRAFT_TEST_PRIVATE_FOCUS_DESKTOP";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = ProcessCommand::new(std::env::current_exe().unwrap())
+                .args(["--exact", "windows::tests::query_focus_tracks_the_actual_preview_thread_focus", "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(30);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= until {
+                    child.kill().unwrap();
+                    let _ = child.wait();
+                    panic!("private focus test timed out");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains("private preview focus transitions verified"),
+                "private focus test: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let name: Vec<u16> = format!("PdfCraftPreviewTest-{}", std::process::id()).encode_utf16().chain(Some(0)).collect();
+        // SAFETY: the name is nul-terminated, other pointers are null; this desktop is never made
+        // visible. The dedicated test process owns the handle until exit (the preview thread is
+        // process-lifetime), and windows are destroyed before the test returns.
+        let desktop = unsafe {
+            CreateDesktopW(
+                PCWSTR(name.as_ptr()),
+                PCWSTR::null(),
+                None,
+                DESKTOP_CONTROL_FLAGS::default(),
+                DESKTOP_CREATEWINDOW.0 | DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0,
+                None,
+            )
+        }
+        .unwrap();
+        // SAFETY: this test thread has not created a window, and the handle is valid.
+        unsafe { SetThreadDesktop(desktop) }.unwrap();
+        TEST_DESKTOP.set(desktop.0 as usize).unwrap();
+        let (_first_init, first) = loaded_preview("1 0 0 rg 0 0 50 50 re f");
+        let (_second_init, second) = loaded_preview("0 1 0 rg 0 0 50 50 re f");
+        // SAFETY: COM interfaces owned by this test; hidden ordinary windows on the private desktop.
+        unsafe {
+            let make_host = || {
+                CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), w!(""), WINDOW_STYLE::default(), 0, 0, 320, 240, None, None, None, None)
+                    .unwrap()
+            };
+            let host_a = make_host();
+            let host_b = make_host();
+            let rect = RECT { left: 0, top: 0, right: 320, bottom: 240 };
+            first.SetWindow(host_a, &rect).unwrap();
+            second.SetWindow(host_b, &rect).unwrap();
+            first.DoPreview().unwrap();
+            second.DoPreview().unwrap();
+            assert!(wait_until(|| child_of(host_a).is_some() && child_of(host_b).is_some()));
+            let pane_a = child_of(host_a).unwrap();
+            let pane_b = child_of(host_b).unwrap();
+            assert_eq!(probe_focus(true), HWND::default());
+            assert_eq!(first.QueryFocus().unwrap(), HWND::default(), "an existing pane is not necessarily focused");
+            first.SetFocus().unwrap();
+            assert_eq!(probe_focus(false), pane_a, "the first pane actually gets focus");
+            assert_eq!(first.QueryFocus().unwrap(), pane_a);
+            second.SetFocus().unwrap();
+            assert_eq!(probe_focus(false), pane_b, "focus really moved to another window");
+            assert_eq!(first.QueryFocus().unwrap(), pane_b, "QueryFocus reports the thread's current focus, not the old pane");
+            assert_eq!(probe_focus(true), HWND::default());
+            assert_eq!(second.QueryFocus().unwrap(), HWND::default());
+            first.Unload().unwrap();
+            second.Unload().unwrap();
+            assert!(wait_until(|| child_of(host_a).is_none() && child_of(host_b).is_none()));
+            assert_eq!(first.QueryFocus().unwrap(), HWND::default());
+            assert_eq!(second.QueryFocus().unwrap(), HWND::default());
+            DestroyWindow(host_a).unwrap();
+            DestroyWindow(host_b).unwrap();
+        }
+        println!("private preview focus transitions verified");
+    }
+
+    #[test]
+    fn site_round_trips_non_frame_identity_replacement_and_null() {
+        let (_init, preview) = loaded_preview("0 0 1 rg 0 0 50 50 re f");
+        // SAFETY: COM references owned by this test; the raw out-parameter is writable.
+        unsafe {
+            let site: IObjectWithSite = preview.cast().unwrap();
+            let first = SHCreateMemStream(Some(b"first")).unwrap();
+            let first_unknown: IUnknown = first.cast().unwrap();
+            let next = SHCreateMemStream(Some(b"second")).unwrap();
+            let next_unknown: IUnknown = next.cast().unwrap();
+            assert!(first.cast::<IPreviewHandlerFrame>().is_err(), "fixture is not a host frame");
+            site.SetSite(&first_unknown).unwrap();
+            assert_eq!(site.GetSite::<IUnknown>().unwrap(), first_unknown, "the assigned site must survive without a frame interface");
+            assert_eq!(site.GetSite::<IStream>().unwrap().cast::<IUnknown>().unwrap(), first_unknown);
+            let first_identity = first_unknown.as_raw();
+            drop(first_unknown);
+            drop(first);
+            assert_eq!(site.GetSite::<IUnknown>().unwrap().as_raw(), first_identity, "the handler owns a reference independent of its caller");
+            let mut out = std::ptr::dangling_mut::<c_void>();
+            let result = (site.vtable().GetSite)(site.as_raw(), &IPreviewHandlerFrame::IID, &mut out);
+            assert_eq!(result, windows::Win32::Foundation::E_NOINTERFACE);
+            assert!(out.is_null(), "unsupported interface clears the output");
+            site.SetSite(&next_unknown).unwrap();
+            assert_eq!(site.GetSite::<IUnknown>().unwrap(), next_unknown, "replacement returns the latest site");
+            assert_ne!(site.GetSite::<IUnknown>().unwrap().as_raw(), first_identity);
+            let mut out = std::ptr::dangling_mut::<c_void>();
+            assert_eq!((site.vtable().GetSite)(site.as_raw(), std::ptr::null(), &mut out), E_POINTER);
+            assert!(out.is_null());
+            assert_eq!((site.vtable().GetSite)(site.as_raw(), &IUnknown::IID, std::ptr::null_mut()), E_POINTER);
+            site.SetSite(None::<&IUnknown>).unwrap();
+            let mut out = std::ptr::dangling_mut::<c_void>();
+            let result = (site.vtable().GetSite)(site.as_raw(), &IUnknown::IID, &mut out);
+            assert_eq!(result, E_FAIL);
+            assert!(out.is_null(), "a cleared site cannot give back a stale pointer");
+        }
+    }
+
     /// A host frame that records the keys the preview offers it and takes Tab, as Explorer does.
     #[implement(IPreviewHandlerFrame)]
     struct Frame {
@@ -1045,6 +1260,25 @@ mod tests {
             let pane = child_of(host).unwrap();
             PostMessageW(Some(pane), WM_KEYDOWN, WPARAM(usize::from(VK_TAB.0)), LPARAM(0)).unwrap();
             assert!(wait_until(|| keys.lock().unwrap().contains(&usize::from(VK_TAB.0))), "the frame saw the Tab key");
+            // Replacing and clearing the site while the pane remains open must also replace or
+            // clear the frame used by its message loop, rather than keep forwarding to the old site.
+            let next_keys = Arc::new(Mutex::new(Vec::new()));
+            let next_frame: IPreviewHandlerFrame = Frame { keys: next_keys.clone() }.into();
+            site.SetSite(&next_frame.cast::<IUnknown>().unwrap()).unwrap();
+            PostMessageW(Some(pane), WM_KEYDOWN, WPARAM(usize::from(VK_TAB.0)), LPARAM(0)).unwrap();
+            assert!(wait_until(|| next_keys.lock().unwrap().len() == 1), "the replacement frame received the key");
+            assert_eq!(keys.lock().unwrap().len(), 1, "the former site no longer receives keys");
+            drop(frame);
+            assert!(wait_until(|| Arc::strong_count(&keys) == 1), "replacing the site released its former frame");
+            site.SetSite(None::<&IUnknown>).unwrap();
+            PostMessageW(Some(pane), WM_KEYDOWN, WPARAM(usize::from(VK_TAB.0)), LPARAM(0)).unwrap();
+            // The probe is queued after the posted key, and pumps the calling thread so even
+            // a stale cross-apartment callback would have been observed before it answers.
+            let _ = probe_focus(false);
+            assert_eq!(keys.lock().unwrap().len(), 1);
+            assert_eq!(next_keys.lock().unwrap().len(), 1, "no frame receives keys after clearing the site");
+            drop(next_frame);
+            assert!(wait_until(|| Arc::strong_count(&next_keys) == 1), "clearing the site released its frame even while the pane is open");
             preview.Unload().unwrap();
             assert!(wait_until(|| child_of(host).is_none()), "the preview's window is gone after Unload");
             DestroyWindow(host).unwrap();
@@ -1065,7 +1299,7 @@ mod tests {
             preview.DoPreview().unwrap();
             let pane = window.GetWindow().expect("the pane, as soon as the preview thread has created it");
             assert!(wait_until(|| child_of(host) == Some(pane)), "the window IOleWindow names is the pane inside the host");
-            assert_eq!(preview.QueryFocus().unwrap(), pane);
+            assert_eq!(window.GetWindow().unwrap(), pane);
             assert_eq!(window.ContextSensitiveHelp(false).unwrap_err().code(), E_NOTIMPL);
             preview.Unload().unwrap();
             assert!(wait_until(|| child_of(host).is_none()), "the preview's window is gone after Unload");
