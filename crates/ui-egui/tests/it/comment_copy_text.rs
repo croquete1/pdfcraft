@@ -288,6 +288,20 @@ fn copied_comments_paste_in_the_same_window_and_in_another_app_sharing_the_clipb
 }
 
 #[test]
+fn an_explicit_empty_paste_event_in_another_app_uses_the_system_comment_payload() {
+    let clipboard = RecordingClipboard::default();
+    let mut origin = harness(page(&[BOX.to_owned()]), &clipboard);
+    copy_comment(&mut origin, 170.0, 115.0);
+    assert_eq!(clipboard.copied().as_deref(), Some("Rectangle"));
+    assert!(clipboard.flavor(COMMENTS_MIME).is_some());
+    let mut other = harness(page(&[]), &clipboard);
+    assert!(other.state().comment_clipboard.is_none(), "no in-app copy in the receiving window");
+    other.event(Event::Paste(String::new()));
+    other.run_steps(3);
+    assert_eq!(pasting(&other), Some(1), "an empty event still resolves the valid system XFDF");
+}
+
+#[test]
 fn something_copied_later_elsewhere_wins_over_the_copied_comments() {
     let clipboard = RecordingClipboard::default();
     let mut h = harness(page(&[highlight(&[ALPHA], Some("Check this"))]), &clipboard);
