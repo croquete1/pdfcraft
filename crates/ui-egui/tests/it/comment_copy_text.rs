@@ -316,6 +316,145 @@ fn copying_comments_from_a_document_that_forbids_copying_leaks_no_page_words() {
     assert_eq!(pasting(&h), Some(1));
 }
 
+fn protected_page(annots: &[String]) -> Vec<u8> {
+    crate::editing::encrypted(page(annots), pdfcraft_cos::Algorithm::Aes256, "", "owner", -1 ^ 0b1_0000)
+}
+
+/// Exercise the registered Copy shortcut, not the direct command dispatch.
+fn copy_shortcut(h: &mut Harness<'static, PdfCraftApp>) {
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::C);
+    h.run_steps(4);
+}
+
+#[test]
+fn the_copy_shortcut_on_a_protected_highlight_copies_the_note_but_not_page_words() {
+    let clipboard = RecordingClipboard::default();
+    let mut h = harness(protected_page(&[highlight(&[ALPHA], Some("Check this"))]), &clipboard);
+    let point = at(&h, 30.0, 155.0);
+    click(&mut h, point, PointerButton::Primary);
+    assert!(h.state().views[0].session.comments.primary().is_some());
+    copy_shortcut(&mut h);
+    assert_eq!(clipboard.copied().as_deref(), Some("Check this"));
+    assert!(clipboard.flavor(COMMENTS_MIME).is_some());
+    assert_eq!(support::shown_notice(&h).as_deref(), Some("The document's security settings don't allow copying text and images"));
+}
+
+#[test]
+fn the_copy_shortcut_on_a_protected_highlight_without_a_note_copies_the_type() {
+    let clipboard = RecordingClipboard::default();
+    let mut h = harness(protected_page(&[highlight(&[ALPHA], None)]), &clipboard);
+    let point = at(&h, 30.0, 155.0);
+    click(&mut h, point, PointerButton::Primary);
+    assert!(h.state().views[0].session.comments.primary().is_some());
+    copy_shortcut(&mut h);
+    assert_eq!(clipboard.copied().as_deref(), Some("Highlight"));
+    assert!(clipboard.flavor(COMMENTS_MIME).is_some());
+}
+
+#[test]
+fn the_copy_shortcut_on_an_unrestricted_highlight_still_copies_the_words_and_note() {
+    let clipboard = RecordingClipboard::default();
+    let mut h = harness(page(&[highlight(&[ALPHA], Some("Check this"))]), &clipboard);
+    let point = at(&h, 30.0, 155.0);
+    click(&mut h, point, PointerButton::Primary);
+    assert!(h.state().views[0].session.comments.primary().is_some());
+    copy_shortcut(&mut h);
+    assert_eq!(clipboard.copied().as_deref(), Some("Alpha\nCheck this"));
+    assert!(clipboard.flavor(COMMENTS_MIME).is_some());
+}
+
+#[test]
+fn the_copy_shortcut_still_refuses_a_mixed_comment_and_page_text_selection_on_a_protected_document() {
+    let clipboard = RecordingClipboard::default();
+    let mut h = harness(protected_page(&[highlight(&[ALPHA], Some("Check this"))]), &clipboard);
+    clipboard.copy_elsewhere("older text");
+    let point = at(&h, 30.0, 155.0);
+    click(&mut h, point, PointerButton::Primary);
+    h.state_mut().views[0].select_text(0, 0, 5);
+    assert!(h.state().views[0].session.comments.primary().is_some());
+    assert!(h.state().views[0].selected_text().is_some_and(|text| !text.is_empty()));
+    copy_shortcut(&mut h);
+    assert!(clipboard.writes().is_empty(), "the annotation exception must not enable page-copy");
+    assert_eq!(clipboard.copied().as_deref(), Some("older text"));
+    assert!(clipboard.flavor(COMMENTS_MIME).is_none());
+}
+
+#[test]
+fn the_copy_shortcut_still_refuses_objects_with_a_comment_selected_on_a_protected_document() {
+    let clipboard = RecordingClipboard::default();
+    let mut h = harness(protected_page(&[BOX.to_owned()]), &clipboard);
+    clipboard.copy_elsewhere("older text");
+    assert!(h.execute("edit.edit_text"));
+    h.run_steps(4);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(4);
+    assert!(
+        h.query_all_by_label_contains("object selected").next().is_some() || h.query_all_by_label_contains("objects selected").next().is_some(),
+        "the objects are selected"
+    );
+    h.state_mut().views[0].session.comments.select_keys(&[(0, 0)]);
+    assert!(h.state().views[0].session.comments.primary().is_some());
+    copy_shortcut(&mut h);
+    assert!(clipboard.writes().is_empty(), "the annotation exception must not enable object-copy");
+    assert_eq!(clipboard.copied().as_deref(), Some("older text"));
+    assert!(h.state().object_clipboard.is_none());
+}
+
+#[test]
+fn the_copy_shortcut_still_refuses_a_selected_image_with_a_comment_on_a_protected_document() {
+    let clipboard = RecordingClipboard::default();
+    let content = "BT /F1 14 Tf 20 150 Td (Alpha beta gamma) Tj ET q 30 0 0 30 90 40 cm /Im Do Q";
+    let pdf = String::from_utf8(page_of(content, &[BOX.to_owned()]))
+        .unwrap()
+        .replace("/Resources << /Font << /F1 5 0 R >> >>", "/Resources << /Font << /F1 5 0 R >> /XObject << /Im 90 0 R >> >>")
+        .replace(
+            "trailer",
+            "90 0 obj << /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 7 >> stream\nff0000>\nendstream endobj\ntrailer",
+        );
+    let mut h = harness(crate::editing::encrypted(pdf.into_bytes(), pdfcraft_cos::Algorithm::Aes256, "", "owner", -1 ^ 0b1_0000), &clipboard);
+    clipboard.copy_elsewhere("older text");
+    assert!(h.execute("edit.edit_text"));
+    h.run_steps(4);
+    assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().page_images(0).len(), 1);
+    h.state_mut().views[0].session.image_selection = Some(pdfcraft_ui_egui::ImageSelection::at(0, 0));
+    h.state_mut().views[0].session.comments.select_keys(&[(0, 0)]);
+    assert!(h.state().views[0].session.comments.primary().is_some());
+    copy_shortcut(&mut h);
+    assert!(clipboard.writes().is_empty(), "the annotation exception must not enable image-copy");
+    assert_eq!(clipboard.copied().as_deref(), Some("older text"));
+    assert!(h.state().last_copied_file.is_none());
+}
+
+#[test]
+fn the_edit_menu_copy_is_enabled_for_a_protected_selected_comment() {
+    let clipboard = RecordingClipboard::default();
+    let mut h = harness(protected_page(&[NOTE.to_owned()]), &clipboard);
+    let point = at(&h, 160.0, 110.0);
+    click(&mut h, point, PointerButton::Primary);
+    support::open_menu(&mut h, "Edit");
+    let row = support::menu_row(&h, "Copy");
+    assert!(!row.accesskit_node().is_disabled());
+    row.click();
+    h.run_steps(4);
+    assert_eq!(clipboard.copied().as_deref(), Some("Remember this"));
+    assert!(clipboard.flavor(COMMENTS_MIME).is_some());
+}
+
+#[test]
+fn a_protected_comment_does_not_enable_copy_while_preparing_a_form() {
+    let clipboard = RecordingClipboard::default();
+    let mut h = harness(protected_page(&[BOX.to_owned()]), &clipboard);
+    let point = at(&h, 170.0, 115.0);
+    click(&mut h, point, PointerButton::Primary);
+    assert!(h.execute("form.prepare"));
+    h.run_steps(3);
+    assert!(h.state().is_preparing());
+    assert!(h.state().views[0].session.comments.primary().is_some());
+    support::open_menu(&mut h, "Edit");
+    assert!(support::menu_row(&h, "Copy").accesskit_node().is_disabled());
+    assert!(clipboard.writes().is_empty());
+}
+
 #[test]
 fn a_comment_with_nothing_to_read_copies_its_type_name_as_text() {
     let clipboard = RecordingClipboard::default();
