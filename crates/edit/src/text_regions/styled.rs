@@ -1,3 +1,4 @@
+use super::super::clip::{BlockClip, widen_block_clip};
 use super::grouping::{across, is_centred, row_rect};
 use super::{
     BlockStyle, CraftFont, Dict, Document, EditError, HashMap, LineEdit, MAX_TYPE3_GLYPHS, Matrix, Metrics, Object, Op, PdfString, Pieces,
@@ -805,6 +806,7 @@ fn splice_with_marker(
     at: usize,
     mut block_ops: Vec<Op>,
     drop: &std::collections::HashSet<usize>,
+    clip: Option<(usize, Op)>,
 ) -> Vec<Vec<u8>> {
     let data = splice(pieces, ops, |i| {
         let mut insert = Vec::new();
@@ -821,6 +823,12 @@ fn splice_with_marker(
         }
         if i == at {
             insert.append(&mut block_ops);
+        }
+        if let Some((ci, re)) = &clip
+            && *ci == i
+        {
+            insert.push(re.clone());
+            return (insert, false);
         }
         (insert, !drop.contains(&i))
     });
@@ -1183,7 +1191,21 @@ pub(crate) fn rewrite_styled_block(
     // safe. The close is not part of `block_ops`: that vector can end inside a text object
     // when the rewrite splits one, and a kept row's operators come later in the stream.
     let marker = if marked { None } else { paragraph_marker(block, lines, &ops) };
-    let data = splice_with_marker(&pieces, &ops, marker, at, block_ops, &drop);
+    let clip = widen_block_clip(
+        doc,
+        BlockClip {
+            enabled: draft != block.editor_text && !split && !block.invisible && *style == BlockStyle::default(),
+            ops: &ops,
+            at,
+            anchor: lead,
+            dropped: &drop,
+            replacement: &block_ops,
+            resources: &res,
+            fonts: &fonts,
+            lines: lines.get(..source_count).unwrap_or_default(),
+        },
+    );
+    let data = splice_with_marker(&pieces, &ops, marker, at, block_ops, &drop, clip);
     let contents = rewritten_contents(doc, &streams, data);
     res.set(b"Font".to_vec(), Object::Dict(fonts));
     doc.update_dict(p.obj, |d| {

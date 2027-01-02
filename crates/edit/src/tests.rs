@@ -1362,10 +1362,8 @@ fn text_page(content: &str) -> Document {
 
 /// The width (third number) of the first `re` rectangle in a content stream.
 fn first_re_width(content: &str) -> Option<f64> {
-    let at = content.find(" re")?;
-    let nums: Vec<f64> = content[..at].split_whitespace().rev().take(4).filter_map(|t| t.parse().ok()).collect();
-    // The four tokens before `re` are `x y w h`; reversed that is `[h, w, y, x]`.
-    nums.get(1).copied()
+    let [_, _, width, _] = pdfcraft_content::parse(content.as_bytes()).ops.iter().find(|op| op.is("re"))?.nums::<4>()?;
+    Some(width)
 }
 
 #[test]
@@ -1453,6 +1451,107 @@ fn a_tight_clip_is_not_widened_over_text_beside_it() {
     let mut doc = text_page(content);
     text::replace_line(&mut doc, 0, 0, "abcdefghijklmnop").unwrap();
     assert_eq!(first_re_width(&streams(&doc, 0).concat()), Some(17.0), "a neighbour in the way keeps the clip");
+}
+
+/// Read actual rectangle operators rather than matching a substring within text or another token.
+fn clip_rect_operands(doc: &Document) -> Vec<[f64; 4]> {
+    pdfcraft_content::parse(streams(doc, 0).concat().as_bytes()).ops.iter().filter(|op| op.is("re")).filter_map(|op| op.nums::<4>()).collect()
+}
+
+#[test]
+fn replacing_text_preserves_a_compound_clip() {
+    // The tight rectangle is only the second subpath of a compound even-odd clip.
+    let mut doc = text_page("q 10 10 30 30 re 72 698 17 14 re W* n BT /F1 10 Tf 72 702 Td (abc) Tj ET Q");
+    let original = clip_rect_operands(&doc);
+    text::replace_line(&mut doc, 0, 0, "abcdefghijklmnop").unwrap();
+    assert_eq!(clip_rect_operands(&reopen(&doc)), original);
+}
+
+#[test]
+fn replacing_text_preserves_rectangles_painted_before_a_nonrectangular_clip() {
+    // Both even-odd fill-and-stroke operators consume the previous rectangle.
+    let after = ["B*", "b*"].map(|paint| {
+        let mut doc = text_page(&format!("q 72 698 17 14 re {paint} 72 698 m 89 698 l 89 712 l 72 712 l h W n BT /F1 10 Tf 72 702 Td (abc) Tj ET Q"));
+        text::replace_line(&mut doc, 0, 0, "abcdefghijklmnop").unwrap();
+        clip_rect_operands(&reopen(&doc))
+    });
+    let original = vec![[72.0, 698.0, 17.0, 14.0]];
+    assert_eq!(after, [original.clone(), original]);
+}
+
+#[test]
+fn replacing_text_preserves_a_clip_shared_with_other_painting() {
+    // A widening could expose red artwork that did not belong to the edited text.
+    for source in [
+        "q 72 698 17 14 re W n 1 0 0 rg 72 698 100 14 re f 0 g BT /F1 10 Tf 72 702 Td (abc) Tj ET Q",
+        "q 72 698 17 14 re W n BT /F1 10 Tf 72 702 Td (abc) Tj ET 1 0 0 rg 72 698 100 14 re f Q",
+    ] {
+        for paragraph in [false, true] {
+            let mut doc = text_page(source);
+            let original = clip_rect_operands(&doc);
+            if paragraph {
+                text::rewrite_block(&mut doc, 0, 0, Some("abcdefghijklmnop"), &text::BlockStyle::default()).unwrap();
+            } else {
+                text::replace_line(&mut doc, 0, 0, "abcdefghijklmnop").unwrap();
+            }
+            assert_eq!(clip_rect_operands(&reopen(&doc)), original);
+        }
+    }
+}
+
+#[test]
+fn text_edits_leave_a_clip_already_cutting_the_source_run_in_place() {
+    let source = "q 72 698 12 14 re W n BT /F1 10 Tf 72 702 Td (abc) Tj ET Q";
+    for paragraph in [false, true] {
+        let mut doc = text_page(source);
+        let original = clip_rect_operands(&doc);
+        if paragraph {
+            text::rewrite_block(&mut doc, 0, 0, Some("abcdefghijklmnop"), &text::BlockStyle::default()).unwrap();
+        } else {
+            text::replace_line(&mut doc, 0, 0, "abcdefghijklmnop").unwrap();
+        }
+        assert_eq!(clip_rect_operands(&reopen(&doc)), original);
+    }
+}
+
+#[test]
+fn paragraph_edit_widens_an_isolated_clip_before_save_and_reopen() {
+    let mut doc = text_page("q 72 698 17 14 re W n BT /F1 10 Tf 72 702 Td (abc) Tj ET Q");
+    let session = text::TextSession::open(&doc, 0, 0).unwrap();
+    session.commit(&mut doc, Some("abcdefghijklmnop"), &text::BlockStyle::default()).unwrap();
+    let doc = reopen(&doc);
+    let rects = clip_rect_operands(&doc);
+    assert_eq!(rects.len(), 1);
+    let [x, _, w, _] = rects[0];
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines[0].text, "abcdefghijklmnop");
+    assert!(x + w + 0.01 >= lines[0].rect[2], "paragraph text is still clipped: {rects:?}, {:?}", lines[0].rect);
+}
+
+#[test]
+fn paragraph_edit_expands_the_final_isolated_clip_to_cover_all_rewritten_rows() {
+    // Some HTML generators put each row in a separate text-only clipping scope.
+    let content = "q 72 698 50 14 re W n BT /F1 10 Tf 72 702 Td (price one) Tj ET Q \
+                   q 72 684 50 14 re W n BT /F1 10 Tf 72 688 Td (price two) Tj ET Q \
+                   q 72 670 50 14 re W n BT /F1 10 Tf 72 674 Td (price end) Tj ET Q";
+    let mut doc = text_page(content);
+    let session = text::TextSession::open(&doc, 0, 0).unwrap();
+    assert_eq!(session.source().rows.len(), 3);
+    session.commit(&mut doc, Some("value1\nvalue2\nvalue3"), &text::BlockStyle::default()).unwrap();
+    let doc = reopen(&doc);
+    let rects = clip_rect_operands(&doc);
+    assert_eq!(rects.len(), 3);
+    // The clipping state selected for the generated text must cover its complete new geometry.
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let [x, y, w, h] = rects[2];
+    for line in &lines {
+        assert!(
+            x <= line.rect[0] + 0.01 && x + w >= line.rect[2] - 0.01 && y <= line.rect[1] + 0.01 && y + h >= line.rect[3] - 0.01,
+            "paragraph row remains clipped: {rects:?}, {:?}",
+            line.rect
+        );
+    }
 }
 
 #[test]

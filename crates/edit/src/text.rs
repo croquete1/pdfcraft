@@ -28,6 +28,7 @@ use regions::{alignment_frame, group_blocks, is_centred, rewrite_styled_block};
 pub use session::TextSession;
 
 mod blocks;
+mod clip;
 mod editor;
 mod fallback;
 mod interp;
