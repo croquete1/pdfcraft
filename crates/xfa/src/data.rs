@@ -108,7 +108,7 @@ impl DataNode {
     }
 
     pub fn text_at(&self, path: &[(String, usize)]) -> Option<&str> {
-        self.get(path).map(|n| n.text.as_str())
+        self.get(path).map(|n| if n.children.is_empty() { n.text.as_str() } else { "" })
     }
 
     /// The value at `path`: its text, or, for a container whose children are all `value`
@@ -116,14 +116,14 @@ impl DataNode {
     pub fn value_at(&self, path: &[(String, usize)]) -> Option<String> {
         let n = self.get(path)?;
         if !n.holds_picks() {
-            return Some(n.text.clone());
+            return Some(if n.children.is_empty() { n.text.clone() } else { String::new() });
         }
         Some(picks_of(n.children.iter().map(|c| c.text.as_str())).collect::<Vec<_>>().join("\n"))
     }
 
-    /// Whether this node holds a multi-select list's picks: children, all `value` elements.
+    /// Whether this node holds a multi-select list's picks: children, all text-only `value` elements.
     pub(crate) fn holds_picks(&self) -> bool {
-        !self.children.is_empty() && self.children.iter().all(|c| c.name == "value")
+        self.text.trim().is_empty() && !self.children.is_empty() && self.children.iter().all(|c| c.name == "value" && c.children.is_empty())
     }
 }
 
@@ -184,7 +184,7 @@ impl DataNode {
                 if let Some(n) = self.ensure(path, &mut budget) {
                     // A multi-select list's picks, one `value` each (see `value_at`), told apart
                     // as the packet writer does: `value` leaves only, or a group holding none.
-                    let picks = if n.children.is_empty() { n.group } else { n.children.iter().all(|c| c.name == "value" && c.children.is_empty()) };
+                    let picks = if n.children.is_empty() { n.group && n.text.trim().is_empty() } else { n.holds_picks() };
                     if picks {
                         n.children = text
                             .split('\n')

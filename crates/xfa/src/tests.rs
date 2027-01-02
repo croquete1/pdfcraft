@@ -8783,6 +8783,8 @@ fn a_field_does_not_bind_to_another_fields_value_or_guess_between_namesakes() {
             "<Choice><Name>Y</Name></Choice>".to_string(),
         ),
         (name.to_string(), "<Left><Name>A</Name></Left><Right><Name>B</Name></Right>".to_string()),
+        (name.to_string(), "<Left><Name>A</Name><Name>B</Name></Left>".to_string()),
+        (name.to_string(), "<Left><Name>A</Name><Name><Part>B</Part></Name></Left>".to_string()),
         // Too much data to look through.
         (name.to_string(), format!("<Root>{}<Name>A</Name></Root>", "<x/>".repeat(1000))),
     ] {
@@ -8871,4 +8873,115 @@ fn incomplete_static_password_binding_check_refuses_save_cleanup() {
     assert!(crate::has_password_values(&doc));
     assert!(matches!(crate::clear_password_values(&mut doc), Err(crate::XfaError::TooLarge(_))));
     assert!(String::from_utf8_lossy(&xfa_bytes(&doc)).contains("<Secret>placeholder</Secret>"));
+}
+
+#[test]
+fn a_structured_value_inside_unknown_container_is_not_a_scalar_binding() {
+    let template = r#"<field name="Name"><ui><textEdit/></ui></field>"#;
+    let fields = vec![FieldDatum { obj: pdfcraft_cos::ObjRef::new(9000, 0), name: "form1[0].Name[0]".into(), data: FieldData::Text("X".into()) }];
+    for data in ["<Wrap><Name><value><Part>A</Part></value></Name></Wrap>", "<Wrap><Name>mixed<value>A</value></Name></Wrap>"] {
+        let mut doc = wrapped_data_form(template, data);
+        assert!(read_values(&doc, &fields).is_empty());
+        let report = write_datasets(&mut doc, &fields).unwrap();
+        assert!(report.written, "{:?}", report.warnings);
+        assert!(String::from_utf8_lossy(&xfa_bytes(&doc)).contains(data));
+        assert_eq!(read_values(&doc, &fields), vec![(fields[0].name.clone(), fields[0].data.clone())]);
+    }
+}
+
+#[test]
+fn repeated_wrapped_field_values_survive_writes_and_reopen() {
+    let field = r#"<field name="Name"><ui><textEdit/></ui></field>"#;
+    let template = format!("{field}{field}");
+    let mut doc = wrapped_data_form(&template, "<Wrap><Name>A</Name><Unbound>keep</Unbound></Wrap>");
+    let fields = [
+        FieldDatum { obj: pdfcraft_cos::ObjRef::new(9000, 0), name: "form1[0].Name[0]".into(), data: FieldData::Text("X".into()) },
+        FieldDatum { obj: pdfcraft_cos::ObjRef::new(9001, 0), name: "form1[0].Name[1]".into(), data: FieldData::Text("Y".into()) },
+    ];
+    assert_eq!(read_values(&doc, &fields), vec![(fields[0].name.clone(), FieldData::Text("A".into()))]);
+    assert!(write_datasets(&mut doc, &fields[..1]).unwrap().written);
+    assert!(write_datasets(&mut doc, &fields[1..]).unwrap().written);
+    let bytes = write_incremental(&doc, &SaveOptions::default()).unwrap();
+    let reopened = Document::open(Arc::new(bytes)).unwrap();
+    assert_eq!(read_values(&reopened, &fields), fields.iter().map(|f| (f.name.clone(), f.data.clone())).collect::<Vec<_>>());
+    assert_eq!(read_values(&reopened, &fields[..1]), vec![(fields[0].name.clone(), fields[0].data.clone())]);
+    let data = crate::data_of(&reopened).unwrap();
+    assert_eq!(data.text_at(&som_to_path("form1[0].Wrap[0].Unbound[0]")), Some("keep"));
+    assert_eq!(data.text_at(&som_to_path("form1[0].Wrap[0].Name[0]")), Some("X"));
+    assert_eq!(data.text_at(&som_to_path("form1[0].Wrap[0].Name[1]")), Some("Y"));
+    assert!(data.get(&som_to_path("form1[0].Name[0]")).is_none());
+}
+
+#[test]
+fn absent_optional_password_parent_in_a_wide_scope_does_not_block_save() {
+    let template = r#"<subform name="Optional"><field name="Secret"><ui><passwordEdit/></ui></field></subform>"#;
+    let data = "<Item/>".repeat(1001);
+    let mut doc = wrapped_data_form(template, &data);
+    let before = xfa_bytes(&doc);
+    assert!(!crate::has_password_values(&doc));
+    assert_eq!(crate::clear_password_values(&mut doc).unwrap(), 0);
+    assert_eq!(xfa_bytes(&doc), before);
+}
+
+#[test]
+fn many_known_child_scopes_do_not_hide_wrapped_password_values() {
+    let template = r#"<field name="Secret"><ui><passwordEdit/></ui></field><subform name="Row"><occur min="0" max="-1"/><field name="Secret"><ui><textEdit/></ui></field></subform>"#;
+    let rows = "<Row><Secret>unbound-row-value</Secret></Row>".repeat(1001);
+    let mut doc = wrapped_data_form(template, &rows);
+    assert!(!crate::has_password_values(&doc));
+    assert_eq!(crate::clear_password_values(&mut doc).unwrap(), 0);
+    let mut doc = wrapped_data_form(template, &format!("{rows}<Wrap><Secret>typed-password</Secret></Wrap>"));
+    assert!(crate::has_password_values(&doc));
+    assert_eq!(crate::clear_password_values(&mut doc).unwrap(), 1);
+    let xml = String::from_utf8(xfa_bytes(&doc)).unwrap();
+    assert!(xml.contains(&rows));
+    assert!(!xml.contains("typed-password"));
+}
+
+#[test]
+fn unrelated_nested_container_does_not_reserve_an_outer_scopes_scalar() {
+    let template = r#"<field name="Name"><ui><textEdit/></ui></field><subform name="Address"><subform name="Name"><field name="Detail"><ui><textEdit/></ui></field></subform></subform>"#;
+    let data = "<Wrap><Name>A</Name></Wrap><Address><Name><Detail>keep</Detail></Name></Address>";
+    let fields = [FieldDatum { obj: pdfcraft_cos::ObjRef::new(9000, 0), name: "form1[0].Name[0]".into(), data: FieldData::Text("X".into()) }];
+    let mut doc = wrapped_data_form(template, data);
+    assert_eq!(read_values(&doc, &fields), vec![(fields[0].name.clone(), FieldData::Text("A".into()))]);
+    assert!(write_datasets(&mut doc, &fields).unwrap().written);
+    assert!(String::from_utf8_lossy(&xfa_bytes(&doc)).contains("<Wrap><Name>X</Name></Wrap><Address><Name><Detail>keep</Detail></Name></Address>"));
+    assert_eq!(read_values(&doc, &fields), vec![(fields[0].name.clone(), fields[0].data.clone())]);
+}
+
+#[test]
+fn a_named_scope_under_an_unnamed_template_root_retains_wrapped_binding() {
+    let xdp = r#"<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform><subform name="Named"><field name="Name"><ui><textEdit/></ui></field><field name="Name"><ui><textEdit/></ui></field></subform></subform></template><xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><Named><Wrap><Name>A</Name><Keep>keep</Keep></Wrap></Named></xfa:data></xfa:datasets></xdp:xdp>"#;
+    let mut doc = Document::open(Arc::new(static_shell(""))).unwrap();
+    let catalog = doc.get(doc.root().unwrap());
+    let acro = doc.resolve(catalog.as_dict().unwrap().get(b"AcroForm").unwrap());
+    let xfa = acro.as_dict().unwrap().get(b"XFA").and_then(Object::as_ref).unwrap();
+    doc.set(xfa, Object::Stream(pdfcraft_cos::Stream::flate(Dict::new(), xdp.as_bytes())));
+    assert!(!crate::is_dynamic(&doc));
+    let fields = [
+        FieldDatum { obj: pdfcraft_cos::ObjRef::new(9000, 0), name: "#subform[0].Named[0].Name[0]".into(), data: FieldData::Text("X".into()) },
+        FieldDatum { obj: pdfcraft_cos::ObjRef::new(9001, 0), name: "#subform[0].Named[0].Name[1]".into(), data: FieldData::Text("Y".into()) },
+    ];
+    assert_eq!(read_values(&doc, &fields), vec![(fields[0].name.clone(), FieldData::Text("A".into()))]);
+    assert!(write_datasets(&mut doc, &fields).unwrap().written);
+    let bytes = write_incremental(&doc, &SaveOptions::default()).unwrap();
+    let reopened = Document::open(Arc::new(bytes)).unwrap();
+    assert_eq!(read_values(&reopened, &fields), fields.iter().map(|f| (f.name.clone(), f.data.clone())).collect::<Vec<_>>());
+    assert_eq!(read_values(&reopened, &fields[..1]), vec![(fields[0].name.clone(), fields[0].data.clone())]);
+    let data = crate::data_of(&reopened).unwrap();
+    assert_eq!(data.text_at(&som_to_path("Named[0].Wrap[0].Keep[0]")), Some("keep"));
+    assert!(data.get(&som_to_path("Named[0].Name[0]")).is_none());
+}
+
+#[test]
+fn direct_password_still_clears_in_an_otherwise_wide_unknown_scope() {
+    let template = r#"<field name="Secret"><ui><passwordEdit/></ui></field>"#;
+    let values = "<Unbound>keep</Unbound>".repeat(1001);
+    let mut doc = wrapped_data_form(template, &format!("{values}<Secret>typed-password</Secret>"));
+    assert!(crate::has_password_values(&doc));
+    assert_eq!(crate::clear_password_values(&mut doc).unwrap(), 1);
+    let xml = String::from_utf8(xfa_bytes(&doc)).unwrap();
+    assert!(xml.contains(&values));
+    assert!(!xml.contains("typed-password"));
 }

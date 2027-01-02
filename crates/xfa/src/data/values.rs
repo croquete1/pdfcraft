@@ -224,7 +224,7 @@ pub(super) fn wanted_in_data(doc: &Document, fields: &[FieldDatum], tpl: Option<
     let mut binder = Binder::new(tpl, &data);
     let mut remaining = MAX_BIND_OUTPUT_BYTES;
     for want in wants.iter_mut().filter(|w| !laid_out.contains(&w.som)) {
-        want.path = binder.path(std::mem::take(&mut want.path));
+        want.path = binder.path(&want.som, std::mem::take(&mut want.path));
         charge_path(&want.path, &mut remaining)?;
     }
     Ok(wants)
@@ -258,7 +258,7 @@ fn values_at(doc: &Document, tpl: Option<&Template>, fields: &[FieldDatum]) -> V
     for f in fields {
         let som = som_of(doc, f);
         let path = path_of(tpl, &som);
-        let path = if is_laid_out(doc, f) { path } else { binder.path(path) };
+        let path = if is_laid_out(doc, f) { path } else { binder.path(&som, path) };
         let Some(text) = data.value_at(&path) else { continue };
         let text = text.as_str();
         let value = match &f.data {

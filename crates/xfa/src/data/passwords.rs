@@ -197,7 +197,7 @@ fn password_dataset_wants(doc: &Document) -> Result<Vec<Want>, XfaError> {
         let mut wants = Vec::new();
         let mut remaining = MAX_BIND_OUTPUT_BYTES;
         for (som, path, default) in candidates {
-            let path = binder.checked_path(path)?;
+            let path = binder.checked_path(&som, path)?;
             if data.value_at(&path).is_some_and(|cur| !cur.is_empty() && cur != default) {
                 charge_path(&path, &mut remaining)?;
                 wants.push(Want { som, path, text: default, ensure: false });
