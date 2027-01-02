@@ -9236,7 +9236,6 @@ fn an_image_on_data_in_another_file_is_removed_whole() {
     }
 }
 
-
 #[test]
 fn flate_wrapped_jpeg_redaction_preserves_surroundings() {
     use std::io::Write;
@@ -9252,22 +9251,9 @@ fn flate_wrapped_jpeg_redaction_preserves_surroundings() {
 
     let mut jpeg = Vec::new();
 
-    ::image::codecs::jpeg::JpegEncoder::new_with_quality(
-        &mut jpeg,
-        95,
-    )
-    .encode(
-        &gray,
-        16,
-        16,
-        ::image::ExtendedColorType::L8,
-    )
-    .unwrap();
+    ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95).encode(&gray, 16, 16, ::image::ExtendedColorType::L8).unwrap();
 
-    let mut encoder = flate2::write::ZlibEncoder::new(
-        Vec::new(),
-        flate2::Compression::default(),
-    );
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
 
     encoder.write_all(&jpeg).unwrap();
     let wrapped = encoder.finish().unwrap();
@@ -9277,40 +9263,19 @@ fn flate_wrapped_jpeg_redaction_preserves_surroundings() {
         &wrapped,
     );
 
-    let mut doc = one_page(
-        b"q 300 0 0 300 0 0 cm /Im0 Do Q",
-        "/XObject << /Im0 7 0 R >>",
-        vec![img],
-    );
+    let mut doc = one_page(b"q 300 0 0 300 0 0 cm /Im0 Do Q", "/XObject << /Im0 7 0 R >>", vec![img]);
 
-    mark(
-        &mut doc,
-        0,
-        &[[125.0, 125.0, 175.0, 175.0]],
-        "",
-    );
+    mark(&mut doc, 0, &[[125.0, 125.0, 175.0, 175.0]], "");
 
     let report = apply(&mut doc, None).unwrap();
 
-    assert_eq!(
-        (report.images_removed, report.images_cleared),
-        (0, 1),
-        "{report:?}"
-    );
+    assert_eq!((report.images_removed, report.images_cleared), (0, 1), "{report:?}");
 
     let page = pdfcraft_model::pages(&doc).swap_remove(0);
 
-    let resources = doc
-        .resolve(page.dict.get(b"Resources").unwrap())
-        .as_dict()
-        .cloned()
-        .unwrap();
+    let resources = doc.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
 
-    let xobjects = doc
-        .resolve(resources.get(b"XObject").unwrap())
-        .as_dict()
-        .cloned()
-        .unwrap();
+    let xobjects = doc.resolve(resources.get(b"XObject").unwrap()).as_dict().cloned().unwrap();
 
     let replacement = xobjects
         .iter()
@@ -9318,8 +9283,7 @@ fn flate_wrapped_jpeg_redaction_preserves_surroundings() {
         .map(|(_, value)| value.clone())
         .expect("Redacted image replacement missing");
 
-    let Object::Stream(image) = &*doc.resolve(&replacement)
-    else {
+    let Object::Stream(image) = &*doc.resolve(&replacement) else {
         panic!("Replacement is not an image stream");
     };
 
@@ -9346,24 +9310,94 @@ fn corrupt_flate_wrapped_jpeg_is_removed_whole() {
         b"invalid compressed JPEG data",
     );
 
-    let mut doc = one_page(
-        b"q 300 0 0 300 0 0 cm /Im0 Do Q",
-        "/XObject << /Im0 7 0 R >>",
-        vec![img],
-    );
+    let mut doc = one_page(b"q 300 0 0 300 0 0 cm /Im0 Do Q", "/XObject << /Im0 7 0 R >>", vec![img]);
 
-    mark(
-        &mut doc,
-        0,
-        &[[125.0, 125.0, 175.0, 175.0]],
-        "",
-    );
+    mark(&mut doc, 0, &[[125.0, 125.0, 175.0, 175.0]], "");
 
     let report = apply(&mut doc, None).unwrap();
 
-    assert_eq!(
-        (report.images_removed, report.images_cleared),
-        (1, 0),
-        "{report:?}"
-    );
+    assert_eq!((report.images_removed, report.images_cleared), (1, 0), "{report:?}");
+}
+
+/// A valid Flate prefix that cannot be read within the run's allowance must refuse the run,
+/// rather than report success after removing the entire image.
+#[test]
+fn flate_wrapped_jpeg_exhausting_the_allowance_refuses_redaction() {
+    let source = colour_jpeg();
+    let wrapped = pdfcraft_filters::encode_flate(&source);
+    let mut probe = pdfcraft_cos::ImageBudget::with_work(u64::MAX);
+    assert!(probe.pay_jpeg(16 * 16 * 3, &wrapped));
+    let compressed_jpeg_cost = u64::MAX - probe.work_left();
+    let dict = "/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/FlateDecode /DCTDecode]";
+    let mut doc = one_page(b"q 300 0 0 300 0 0 cm /Im0 Do Q", "/XObject << /Im0 7 0 R >>", vec![stream(dict, &wrapped)]);
+    mark(&mut doc, 0, &[[125.0, 125.0, 175.0, 175.0]], "");
+    let page = pdfcraft_model::pages(&doc).swap_remove(0);
+    let resources = doc.resolve(page.dict.get(b"Resources").unwrap());
+    let objects = doc.resolve(resources.as_dict().unwrap().get(b"XObject").unwrap());
+    let original = doc.resolve(objects.as_dict().unwrap().get(b"Im0").unwrap());
+    let Object::Stream(image) = &*original else { panic!("original image") };
+    let mut budget = pdfcraft_cos::ImageBudget::with_work(compressed_jpeg_cost);
+    assert!(matches!(crate::image::clear(&doc, image, &pdfcraft_content::Matrix::IDENTITY, &[[0.0, 0.0, 0.5, 1.0]], &mut budget), Err(())));
+    assert_eq!(budget.refused(), 1, "an exhausted prefix decode must count as a refusal");
+
+    // Charge both the actual Flate decode and the JPEG decoder's *unwrapped* input, not
+    // the compressed length twice. Derive the exact allowance from the shared budget API.
+    let chain = image.filters();
+    let mut expected = pdfcraft_cos::ImageBudget::with_work(u64::MAX);
+    let unpacked = expected.decode_chain(&chain[..1], &wrapped, pdfcraft_cos::MAX_DECODED).unwrap();
+    assert_eq!(unpacked, source);
+    assert!(expected.pay_jpeg(16 * 16 * 3, &unpacked));
+    let mut actual = pdfcraft_cos::ImageBudget::with_work(u64::MAX);
+    assert!(matches!(crate::image::clear(&doc, image, &pdfcraft_content::Matrix::IDENTITY, &[[0.0, 0.0, 0.5, 1.0]], &mut actual), Ok(Some(_))));
+    assert_eq!(actual.work_left(), expected.work_left(), "the JPEG read must pay for its decoded input");
+    // apply_within is the non-transactional worker: public apply commits only on success.
+    let result = crate::apply_within(&mut doc, None, pdfcraft_cos::ImageBudget::with_work(compressed_jpeg_cost));
+    assert!(matches!(result, Err(crate::RedactError::ImagesPastAllowance)), "{result:?}");
+}
+
+/// Reopen the full rewrite, verify every pixel rather than a few samples, and ensure the
+/// original compressed stream is absent.
+#[test]
+fn flate_wrapped_jpeg_saved_redaction_preserves_every_unmarked_sample() {
+    for (components, color, kind) in [(1usize, "DeviceGray", ::image::ExtendedColorType::L8), (3, "DeviceRGB", ::image::ExtendedColorType::Rgb8)] {
+        let pixels: Vec<u8> = (0..16 * 16 * components).map(|i| (32 + (i * 13) % 192) as u8).collect();
+        let mut jpeg = Vec::new();
+        ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95).encode(&pixels, 16, 16, kind).unwrap();
+        let input = ::image::load_from_memory_with_format(&jpeg, ::image::ImageFormat::Jpeg).unwrap();
+        let mut expected = if components == 1 { input.into_luma8().into_raw() } else { input.into_rgb8().into_raw() };
+        for y in 6..10 {
+            for x in 6..10 {
+                expected[(y * 16 + x) * components..(y * 16 + x + 1) * components].fill(0);
+            }
+        }
+        let wrapped = pdfcraft_filters::encode_flate(&jpeg);
+        let dict =
+            format!("/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace /{color} /BitsPerComponent 8 /Filter [/FlateDecode /DCTDecode]");
+        let mut doc = one_page(b"q 300 0 0 300 0 0 cm /Im0 Do Q", "/XObject << /Im0 7 0 R >>", vec![stream(&dict, &wrapped)]);
+        mark(&mut doc, 0, &[[125.0, 125.0, 175.0, 175.0]], "");
+        let report = apply(&mut doc, None).unwrap();
+        assert_eq!((report.images_removed, report.images_cleared), (0, 1));
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        assert!(!saved.windows(wrapped.len()).any(|part| part == wrapped), "the original compressed scan survived");
+        let saved = Document::open(Arc::new(saved)).unwrap();
+        assert_eq!(cleared_samples(&saved).unwrap(), expected, "{color}");
+    }
+}
+
+/// Unsupported parameters and valid Flate containing invalid JPEG data stay fail-closed.
+#[test]
+fn invalid_or_parameterized_flate_wrapped_jpeg_is_removed_whole() {
+    let encoded = pdfcraft_filters::encode_flate(&colour_jpeg());
+    let bad_jpeg = pdfcraft_filters::encode_flate(b"not a JPEG");
+    for (data, parameters) in [(&encoded[..], "/DecodeParms [null << /ColorTransform 0 >>]"), (&bad_jpeg[..], "")] {
+        let dict = format!(
+            "/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/FlateDecode /DCTDecode] {parameters}"
+        );
+        let mut doc = one_page(b"q 300 0 0 300 0 0 cm /Im0 Do Q", "/XObject << /Im0 7 0 R >>", vec![stream(&dict, data)]);
+        mark(&mut doc, 0, &[[125.0, 125.0, 175.0, 175.0]], "");
+        let report = apply(&mut doc, None).unwrap();
+        assert_eq!((report.images_removed, report.images_cleared), (1, 0), "{report:?}");
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        assert!(!saved.windows(data.len()).any(|part| part == data), "the removed image survived");
+    }
 }

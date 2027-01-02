@@ -182,53 +182,58 @@ fn dct_components(doc: &Document, s: &Stream) -> Option<usize> {
     }
 }
 
-/// A DCT (JPEG) image's samples for clearing, paid for out of the run's image allowance first:
-/// the decoder reads the encoded bytes itself, so only a single 8-bit gray or RGB filter layout is
-/// decoded (#2246), and decoding a scan is work like any other codec's, so a file of many large
-/// JPEGs can't keep one apply busy past the allowance. `None` removes the image whole.
-fn dct_data(doc: &Document, budget: &mut ImageBudget, s: &Stream, ncomp: usize, bpc: usize, w: usize, h: usize) -> Option<Vec<u8>> {
-    // A reader that follows `/F` draws the other file's JPEG, not these bytes, so clearing them
-    // would not redact what it shows (the JBIG2 path refuses such images too).
-    if data_elsewhere(doc, s) {
-        return None;
-    }
-    if bpc != 8 || !budget.pay_jpeg((w as u64).saturating_mul(h as u64).saturating_mul(ncomp as u64), &s.raw) {
-        return None;
-    }
-    if matches!(
+/// Only the exact unparameterized Flate-wrapped DCT layout is handled by the two-stage path.
+fn flate_wrapped_dct(s: &Stream) -> bool {
+    matches!(
         s.dict.get(b"Filter"),
         Some(Object::Array(a))
             if a.len() == 2
                 && a[0].as_name() == Some(b"FlateDecode".as_slice())
                 && a[1].as_name() == Some(b"DCTDecode".as_slice())
-    ) {
-        // Only the exact two-filter layout is supported here.
-        // Parameterized variants remain fail-closed.
-        if s.dict.contains(b"DecodeParms") {
-            return None;
-        }
+                && !s.dict.contains(b"DecodeParms")
+    )
+}
 
-        let direct = doc.with_direct_parms(s);
-        let chain = direct.filters();
-        let Some(((pdfcraft_filters::Filter::Dct, _), prefix)) =
-            chain.split_last()
-        else {
+/// A DCT (JPEG) image's samples for clearing, paid for out of the run's image allowance:
+/// a single 8-bit gray or RGB JPEG, optionally wrapped in an unparameterized Flate stream.
+/// The prefix decode and the JPEG decoder's actual encoded input both pay for their work.
+/// `None` removes the image whole unless the run's allowance was exhausted.
+fn dct_data(doc: &Document, budget: &mut ImageBudget, s: &Stream, ncomp: usize, bpc: usize, w: usize, h: usize) -> Option<Vec<u8>> {
+    // A reader that follows `/F` draws the other file's JPEG, not these bytes, so clearing them
+    // would not redact what it shows (the JBIG2 path refuses such images too).
+    if data_elsewhere(doc, s) || bpc != 8 {
+        return None;
+    }
+    let unwrapped;
+    let jpeg = if flate_wrapped_dct(s) {
+        let chain = s.filters();
+        let [(pdfcraft_filters::Filter::Flate, _), (pdfcraft_filters::Filter::Dct, _)] = chain.as_slice() else {
             return None;
         };
-
-        let raw = budget
-            .decode_chain(prefix, &s.raw, pdfcraft_cos::MAX_DECODED)
-            .ok()?;
-
-        let mut jpeg = s.clone();
-        jpeg.raw = raw.into();
-        jpeg.dict
-            .set(b"Filter".to_vec(), Object::name("DCTDecode"));
-
-        jpeg_samples(doc, &jpeg, ncomp, w, h)
+        let raw = match budget.decode_chain(&chain[..1], &s.raw, pdfcraft_cos::MAX_DECODED) {
+            Ok(raw) => raw,
+            Err(_) => {
+                // decode_chain spends work but does not count image refusals. Match the
+                // image decoder's handling of an exhausted allowance so Apply aborts.
+                if budget.work_left() == 0 {
+                    let _ = budget.pay_pixels(1);
+                }
+                return None;
+            }
+        };
+        let mut copy = s.clone();
+        copy.raw = raw.into();
+        copy.dict.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+        unwrapped = copy;
+        &unwrapped
     } else {
-        jpeg_samples(doc, s, ncomp, w, h)
+        s
+    };
+    let samples = (w as u64).saturating_mul(h as u64).saturating_mul(ncomp as u64);
+    if !budget.pay_jpeg(samples, &jpeg.raw) {
+        return None;
     }
+    jpeg_samples(doc, jpeg, ncomp, w, h)
 }
 
 /// Pays for the pixels of image `s` of `held` decoded bytes when its `/Width` or `/Height` is a
@@ -276,8 +281,8 @@ pub(crate) fn clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
 
 /// What the stream's filter chain says about the codecs this path can clear. `None` when the
 /// image cannot be decoded at all, which the caller answers by removing it whole. A fax or JBIG2
-/// codec must be the last filter; a DCT codec must be the only one, since its decoder reads the
-/// encoded bytes itself.
+/// codec must be the last filter; DCT reads its JPEG bytes directly or after an unparameterized
+/// Flate wrapper.
 fn filters(s: &Stream) -> Option<(bool, bool, bool)> {
     let supported = |n: &[u8]| {
         matches!(
@@ -302,11 +307,7 @@ fn filters(s: &Stream) -> Option<(bool, bool, bool)> {
             let chain: Vec<&Object> = a.iter().filter(|f| !crypt(f)).collect();
             match chain.split_last() {
                 Some((last, before)) if fax(last) || jbig2(last) => before.iter().all(|f| readable(f)).then_some((fax(last), jbig2(last), false)),
-                Some((last, before)) if dct(last) => (chain.len() == 1
-    || (chain.len() == 2
-        && before.len() == 1
-        && before[0].as_name() == Some(b"FlateDecode".as_slice())))
-    .then_some((false, false, true)),
+                Some((last, _)) if dct(last) => (chain.len() == 1 || flate_wrapped_dct(s)).then_some((false, false, true)),
                 _ => chain.iter().all(|f| readable(f)).then_some((false, false, false)),
             }
         }
