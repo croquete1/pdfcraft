@@ -14,6 +14,19 @@ pub(crate) struct Mark {
     pub(crate) quads: Vec<[f32; 8]>,
 }
 
+impl Mark {
+    /// Read the whole mark, or refuse a truncated layer or one beyond the work budget.
+    pub(crate) fn read(&self, text: &PageText) -> Result<String, CopyText> {
+        if text.truncated {
+            return Err(CopyText::Unreadable);
+        }
+        if !text.mark_in_budget(&self.quads) {
+            return Err(CopyText::TooLarge);
+        }
+        Ok(text.text_in_quads(&self.info, &self.quads))
+    }
+}
+
 /// What "Copy text" can do for a comment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CopyText {
@@ -119,6 +132,7 @@ impl TextFields<'_> {
             return kind;
         }
         match (self.texts.get(&a.page), info.pages.get(a.page)) {
+            (Some(text), Some(_)) if text.truncated => CopyText::Unreadable,
             (Some(text), Some(_)) if !text.mark_in_budget(&a.quads) => CopyText::TooLarge,
             (Some(text), Some(page)) if self.cover.covers(text, page, a) => CopyText::Ready,
             (Some(_), Some(_)) => CopyText::NoText,
@@ -162,10 +176,7 @@ impl PdfCraftApp {
         }
         let mark = Mark { page, info, quads };
         let Some(view) = self.views.get(i) else { return };
-        let read = view.session.texts.get(&page).map(|t| match t.mark_in_budget(&mark.quads) {
-            true => Ok(t.text_in_quads(&mark.info, &mark.quads)),
-            false => Err(CopyText::TooLarge),
-        });
+        let read = view.session.texts.get(&page).map(|t| mark.read(t));
         match read {
             Some(Ok(text)) => self.put_marked(Ok(&text)),
             Some(Err(why)) => self.put_marked(Err(why)),

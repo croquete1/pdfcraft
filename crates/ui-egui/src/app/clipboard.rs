@@ -1,6 +1,6 @@
 use craft::host::queue::Priority;
 // PLAN: needs the `platform-clipboard` feature on the `craft` dependency in crates/ui-egui/Cargo.toml (owner: pdf-hub-w1); `craft::platform::clipboard` exists only with it
-use craft::platform::clipboard::{CLIPBOARD_FAILED, ClipboardImage, Flavor, HTML, RGBA8, TEXT};
+use craft::platform::clipboard::{CLIPBOARD_FAILED, ClipboardImage, Flavor, HTML, RGBA8, TEXT, Written};
 
 #[cfg(target_os = "linux")]
 mod wayland;
@@ -111,10 +111,11 @@ impl PdfCraftApp {
         self.put_flavors(&[Flavor::text(text)])
     }
 
-    /// Every write to the system clipboard passes through here: a written copy replaces whatever Copy comments left,
-    /// so the remembered comment copy is dropped.
-    pub(crate) fn wrote_to_clipboard<T, E>(&mut self, written: Result<T, E>) -> Result<T, E> {
-        if written.is_ok() {
+    /// Only a write that reached the system clipboard supersedes an older copy or its pending text job.
+    /// A refused or fenced write leaves both the previous clipboard contents and their association intact.
+    pub(crate) fn wrote_to_clipboard<E>(&mut self, written: Result<Written, E>) -> Result<Written, E> {
+        if matches!(&written, Ok(Written::Written)) {
+            self.cancel_text_copies();
             self.comment_clip_written = None;
             self.own_clip_writes += 1;
         }
@@ -658,8 +659,10 @@ mod review_tests {
     fn a_write_to_the_clipboard_drops_the_remembered_comment_copy_and_a_failed_one_keeps_it() {
         let (mut app, _) = app_with_clipboard();
         app.comment_clip_written = written("Rectangle");
-        let failed: Result<(), ()> = Err(());
+        let failed: Result<Written, ()> = Err(());
         assert!(app.wrote_to_clipboard(failed).is_err());
+        assert_eq!(app.comment_clip_written, written("Rectangle"));
+        assert!(app.wrote_to_clipboard(Ok::<_, ()>(Written::Fenced)).is_ok());
         assert_eq!(app.comment_clip_written, written("Rectangle"));
         assert!(app.put_text("Rectangle"));
         assert_eq!(app.comment_clip_written, None);
@@ -773,6 +776,73 @@ mod review_tests {
         assert_eq!(jobs.waiting(), 1, "the selection's copy started");
         assert!(app.comment_clipboard.is_none(), "the comment was not copied");
         assert!(writes.lock().unwrap().is_empty(), "no comment payload reached the clipboard");
+    }
+
+    /// A native clipboard write can finish while a worker is still reading the previous mark.
+    /// Use the real image/snapshot copy entry points and control both the queued and completed worker result.
+    fn marked_copy_race(snapshot: bool, completed: bool, rejected: bool, fenced: bool) {
+        let ctx = egui::Context::default();
+        let (mut app, writes) = app_with_clipboard();
+        if rejected {
+            let record = writes.clone();
+            app.clipboard = Clipboard::new(EventClipboard::new(
+                || 0,
+                move |flavors| {
+                    if flavors.iter().any(|f| f.mime == RGBA8) {
+                        return Err(craft::platform::clipboard::ClipboardError::NoFormat);
+                    }
+                    record.lock().unwrap().push(flavors.to_vec());
+                    Ok(0)
+                },
+            ));
+        }
+        assert_eq!(paste(&mut app, vec![green()]), 1);
+        let jobs = Arc::new(ManualJobs::new());
+        app.text_copies = JobQueue::new(jobs.clone(), Wake::none(), QueueOptions::default());
+        let id = app.views[0].id;
+        app.text_copies.submit(id, Priority::BACKGROUND, |_| CopyStep::Marked(Ok("older mark".into())));
+        assert!(app.text_copies.contains(&id));
+        if completed {
+            assert!(jobs.run_next(), "the old result has finished but has not reached the clipboard");
+        }
+
+        app.clipboard.set_synthetic(fenced);
+        let copied = if snapshot { app.snapshot(&ctx, 0, 0, [0.0, 0.0, 4.0, 4.0]).is_ok() } else { app.copy_page_image(0, 0) };
+        assert_eq!(copied, !rejected);
+        app.clipboard.set_synthetic(false);
+        jobs.run_all();
+        app.drain_text_copies(&ctx);
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 1, "the newer image must not be overwritten; a failed write must not discard the old copy");
+        if rejected || fenced {
+            assert!(writes[0].iter().any(|f| f.mime == TEXT && f.data == b"older mark"));
+        } else {
+            assert!(writes[0].iter().any(|f| f.mime == RGBA8), "the only write holds the image");
+        }
+    }
+
+    #[test]
+    fn copy_image_supersedes_queued_and_finished_marked_text() {
+        for completed in [false, true] {
+            marked_copy_race(false, completed, false, false);
+        }
+    }
+
+    #[test]
+    fn snapshot_supersedes_queued_and_finished_marked_text() {
+        for completed in [false, true] {
+            marked_copy_race(true, completed, false, false);
+        }
+    }
+
+    #[test]
+    fn a_rejected_image_or_snapshot_preserves_pending_marked_text() {
+        for snapshot in [false, true] {
+            for completed in [false, true] {
+                marked_copy_race(snapshot, completed, true, false);
+                marked_copy_race(snapshot, completed, false, true);
+            }
+        }
     }
 
     /// Review of #8604: Copy of the selected fields while a whole-document text copy is still

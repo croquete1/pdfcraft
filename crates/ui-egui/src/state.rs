@@ -325,11 +325,13 @@ impl DocumentCopyJob {
     /// The glyphs taken from `page`: all of them, or the part a selection covers.
     fn part(&mut self, page: usize, t: &pdfcraft_render::PageText) -> String {
         if let Some(mark) = &self.mark {
-            if !t.mark_in_budget(&mark.quads) {
-                self.refused.get_or_insert(crate::app::CopyText::TooLarge);
-                return String::new();
-            }
-            return t.text_in_quads(&mark.info, &mark.quads);
+            return match mark.read(t) {
+                Ok(text) => text,
+                Err(why) => {
+                    self.refused.get_or_insert(why);
+                    String::new()
+                }
+            };
         }
         let range = match self.span {
             Some(span) => span.on(page, t.glyphs.len()).unwrap_or_default(),

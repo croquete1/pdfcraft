@@ -1092,6 +1092,55 @@ fn a_background_read_that_is_refused_ends_in_its_reason() {
     assert_eq!(run(DocumentCopyJob::of_mark(view, doc, mark(vec![a.quads[0]; many]))), Err(CopyText::TooLarge));
 }
 
+/// Copy must not report a retained fragment as the complete marked text, regardless of how its layer is obtained.
+#[test]
+fn truncated_marked_text_background_job_returns_unreadable() {
+    use crate::app::CopyText;
+    use crate::state::{CopyStep, DocumentCopyJob};
+    let (mut app, _copied) = web_copy_app_of(fox_pdf(&[FOX_MARK]));
+    app.views[0].want_text(&app.session, &[0], &[], true);
+    let layer = app.views[0].session.texts.get_mut(&0).expect("a real layer from the fixture");
+    assert!(!layer.truncated && !layer.glyphs.is_empty());
+    Arc::make_mut(layer).truncated = true;
+
+    let doc = app.session.get(app.views[0].id).unwrap();
+    let a = doc.info.annotations.iter().find(|a| a.subtype == "Highlight").unwrap();
+    let mark = crate::app::Mark { page: 0, info: doc.info.pages[0].clone(), quads: a.quads.clone() };
+    assert_eq!(app.views[0].session.texts[&0].text_in_quads(&mark.info, &mark.quads), "fox", "some words are retained");
+    let job = DocumentCopyJob::of_mark(&app.views[0], doc, mark);
+    let cancel = craft::host::queue::Cancel::new();
+    let Some(CopyStep::Marked(read)) = job.run(&cancel, usize::MAX) else { panic!("a marked job must finish") };
+    assert_eq!(read, Err(CopyText::Unreadable), "the background path cannot copy a truncated layer");
+}
+
+#[test]
+fn truncated_marked_text_cached_copy_preserves_clipboard_and_reports_reason() {
+    let (mut app, copied) = web_copy_app_of(fox_pdf(&[FOX_MARK]));
+    app.views[0].want_text(&app.session, &[0], &[], true);
+    Arc::make_mut(app.views[0].session.texts.get_mut(&0).expect("read layer")).truncated = true;
+    app.put_text("before");
+    app.posted_notices.clear();
+    app.copy_comment_text(0, 0, 0);
+    drain_passes(&mut app);
+    assert_eq!(copied.lock().unwrap().as_slice(), ["before"]);
+    assert!(app.posted_notices.contains(&notice("The page's text could not be read")));
+}
+
+#[test]
+fn truncated_marked_text_disables_copy_menu_but_a_note_is_still_available() {
+    use crate::app::CopyText;
+    let (mut app, copied) = web_copy_app_of(fox_pdf(&[FOX_MARK, NOTE]));
+    app.views[0].want_text(&app.session, &[0], &[], true);
+    Arc::make_mut(app.views[0].session.texts.get_mut(&0).expect("read layer")).truncated = true;
+    let doc = app.session.get(app.views[0].id).unwrap();
+    let a = doc.info.annotations.iter().find(|a| a.subtype == "Highlight").unwrap();
+    assert_eq!(app.views[0].session.copy_text_state(&doc.info, a), CopyText::Unreadable);
+    let note = doc.info.annotations.iter().find(|a| a.subtype == "Text").unwrap();
+    assert_eq!(app.views[0].session.copy_text_state(&doc.info, note), CopyText::Ready);
+    app.copy_comment_text(0, 0, 1);
+    assert_eq!(copied.lock().unwrap().as_slice(), ["Note"]);
+}
+
 /// The refusals put a notice up and nothing on the clipboard.
 #[test]
 fn a_refused_mark_says_why_and_writes_nothing() {
