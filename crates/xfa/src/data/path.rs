@@ -69,69 +69,170 @@ pub fn som_to_path(som: &str) -> DataPath {
         .collect()
 }
 
-/// Most data nodes looked through for one field's value ([`Binder`]).
+/// Maximum work for one previously unknown scope, including direct child checks.
 const MAX_BIND_NODES: usize = 1000;
 
-/// Finds the data node of a static form's field when the data wraps it in containers the template
-/// doesn't have, as data made for an industry schema does (#5337).
+type ChildIndex<'a> = std::collections::HashMap<&'a str, Vec<&'a DataNode>>;
+
+/// Limit a resolved relative path's owned bytes and all retained output paths of a write.
+const MAX_BIND_PATH_BYTES: usize = 64 << 10;
+pub(super) const MAX_BIND_OUTPUT_BYTES: usize = 64 << 20;
+
+pub(super) fn charge_path(path: &[(String, usize)], remaining: &mut usize) -> Result<(), super::XfaError> {
+    for (name, _) in path {
+        *remaining = remaining
+            .checked_sub(name.len().saturating_add(std::mem::size_of::<(String, usize)>()))
+            .ok_or_else(|| super::XfaError::TooLarge("the XFA data binding paths exceed the write budget".into()))?;
+    }
+    Ok(())
+}
+
+struct RelativeNode<'a> {
+    parent: Option<usize>,
+    name: &'a str,
+    index: usize,
+}
+
+/// Shared prefixes, borrowed names: each visited data node contributes at most one entry
+/// regardless of how many descendant leaves name the same wrapping element.
+#[derive(Default)]
+struct ScopeValues<'a> {
+    nodes: Vec<RelativeNode<'a>>,
+    leaves: std::collections::HashMap<&'a str, Option<usize>>,
+}
+
+impl ScopeValues<'_> {
+    fn path(&self, leaf: &str) -> Result<Option<DataPath>, ()> {
+        let Some(mut at) = self.leaves.get(leaf).and_then(|index| *index) else { return Ok(None) };
+        let mut path = DataPath::new();
+        let mut remaining = MAX_BIND_PATH_BYTES;
+        loop {
+            let node = self.nodes.get(at).ok_or(())?;
+            remaining = remaining.checked_sub(node.name.len().saturating_add(std::mem::size_of::<(String, usize)>())).ok_or(())?;
+            path.push((node.name.to_owned(), node.index));
+            let Some(parent) = node.parent else { break };
+            at = parent;
+        }
+        path.reverse();
+        Ok(Some(path))
+    }
+}
+
+pub(super) fn wrapped_bindings(doc: &super::Document) -> bool {
+    crate::existing_layout(doc).is_none() && !crate::is_dynamic(doc)
+}
+
+/// Finds the data node of a static form's field inside a container absent from the template.
+/// Each parent index and each known template scope are examined at most once per operation.
+/// Known child scopes are never entered by the ancestor's search: the cached searches are
+/// disjoint, so many fields cannot multiply the number of dataset children examined.
 pub(super) struct Binder<'a> {
-    tpl: Option<&'a Template>,
     data: &'a DataNode,
-    /// The names of the template's containers, collected when first needed.
-    containers: std::cell::OnceCell<std::collections::HashSet<&'a str>>,
+    containers: std::collections::HashSet<&'a str>,
+    // DataNodes are borrowed for the binder's lifetime; addresses are identity keys only.
+    children: std::collections::HashMap<*const DataNode, Option<ChildIndex<'a>>>,
+    scopes: std::collections::HashMap<*const DataNode, Option<ScopeValues<'a>>>,
 }
 
 impl<'a> Binder<'a> {
     pub(super) fn new(tpl: Option<&'a Template>, data: &'a DataNode) -> Self {
-        Self { tpl, data, containers: std::cell::OnceCell::new() }
+        Self { data, containers: tpl.map(container_names).unwrap_or_default(), children: Default::default(), scopes: Default::default() }
     }
 
-    /// Where the value of the field with data path `path` is: `path` itself, unless the data has
-    /// no such node and exactly one value of that name in containers unknown to the template.
-    pub(super) fn path(&self, path: DataPath) -> DataPath {
-        self.wrapped(&path).unwrap_or(path)
+    /// The exact path wins. Missing or ambiguous values never redirect to a different scope.
+    pub(super) fn path(&mut self, path: DataPath) -> DataPath {
+        self.wrapped(&path).ok().flatten().unwrap_or(path)
     }
 
-    fn wrapped(&self, path: &[(String, usize)]) -> Option<DataPath> {
-        let tpl = self.tpl?;
-        let ((leaf, 0), parent) = path.split_last()? else { return None };
-        let scope = self.data.get(parent)?;
-        if parent.is_empty() || scope.children.iter().any(|c| &c.name == leaf) {
-            return None;
+    pub(super) fn checked_path(&mut self, path: DataPath) -> Result<DataPath, super::XfaError> {
+        match self.wrapped(&path) {
+            Ok(Some(bound)) => Ok(bound),
+            Ok(None) => Ok(path),
+            // The exact path still wins in a wide scope. Only an unresolved candidate
+            // requires reporting that a possible wrapped password could not be checked.
+            Err(()) if self.data.get(&path).is_some() => Ok(path),
+            Err(()) => Err(super::XfaError::TooLarge("the XFA data binding search could not check every possible password field value".into())),
         }
-        let containers = self.containers.get_or_init(|| container_names(tpl));
-        let mut found = None;
-        let mut seen = 0usize;
-        let mut pending = vec![(scope, parent.to_vec())];
-        while let Some((node, at)) = pending.pop() {
-            let mut counts = std::collections::HashMap::<&str, usize>::new();
-            for child in &node.children {
-                seen += 1;
-                if seen > MAX_BIND_NODES {
+    }
+
+    fn children_of(&mut self, node: &'a DataNode) -> Result<&ChildIndex<'a>, ()> {
+        self.children
+            .entry(std::ptr::from_ref(node))
+            .or_insert_with(|| {
+                if node.children.len() > MAX_BIND_NODES {
                     return None;
                 }
-                let count = counts.entry(child.name.as_str()).or_default();
-                let index = *count;
-                *count += 1;
-                let is_value = child.children.is_empty() || child.holds_picks();
-                // What a container of the template holds belongs to that container's own fields.
-                if (is_value && &child.name != leaf) || (!is_value && containers.contains(child.name.as_str())) {
-                    continue;
+                let mut index: ChildIndex<'a> = Default::default();
+                for child in &node.children {
+                    index.entry(&child.name).or_default().push(child);
                 }
-                let mut below = at.clone();
-                below.push((child.name.clone(), index));
-                if !is_value {
-                    pending.push((child, below));
-                } else if found.replace(below).is_some() {
-                    return None;
-                }
-            }
+                Some(index)
+            })
+            .as_ref()
+            .ok_or(())
+    }
+
+    fn scope(&mut self, path: &[(String, usize)]) -> Result<Option<&'a DataNode>, ()> {
+        let mut node = self.data;
+        for (name, index) in path {
+            let Some(child) = self.children_of(node)?.get(name.as_str()).and_then(|nodes| nodes.get(*index)).copied() else {
+                return Ok(None);
+            };
+            node = child;
         }
-        found
+        Ok(Some(node))
+    }
+
+    fn wrapped(&mut self, path: &[(String, usize)]) -> Result<Option<DataPath>, ()> {
+        let Some(((leaf, 0), parent)) = path.split_last() else { return Ok(None) };
+        if !parent.last().is_some_and(|(name, _)| self.containers.contains(name.as_str())) {
+            return Ok(None);
+        }
+        let Some(scope) = self.scope(parent)? else { return Ok(None) };
+        if self.children_of(scope)?.contains_key(leaf.as_str()) {
+            return Ok(None);
+        }
+        let containers = &self.containers;
+        let values = self.scopes.entry(std::ptr::from_ref(scope)).or_insert_with(|| scope_values(scope, containers)).as_ref().ok_or(())?;
+        let Some(relative) = values.path(leaf)? else { return Ok(None) };
+        let mut bound = parent.to_vec();
+        bound.extend(relative);
+        Ok(Some(bound))
     }
 }
 
-/// The names of every subform and area of the template.
+/// Find every unique leaf in one scope in one pass, recording ambiguity as well as a hit.
+/// The work limit includes checking multi-select children, and no partial map is ever used.
+fn scope_values<'a>(scope: &'a DataNode, containers: &std::collections::HashSet<&str>) -> Option<ScopeValues<'a>> {
+    let mut values: ScopeValues<'a> = Default::default();
+    let mut remaining = MAX_BIND_NODES;
+    let mut pending = vec![(scope, None)];
+    while let Some((node, at)) = pending.pop() {
+        remaining = remaining.checked_sub(node.children.len())?;
+        let mut counts = std::collections::HashMap::<&str, usize>::new();
+        for child in &node.children {
+            // Even the leaf of a known exclusion group belongs to that group's own data scope.
+            if containers.contains(child.name.as_str()) {
+                continue;
+            }
+            let count = counts.entry(child.name.as_str()).or_default();
+            let index = *count;
+            *count += 1;
+            remaining = remaining.checked_sub(child.children.len())?;
+            let is_value = child.children.is_empty() || child.holds_picks();
+            let below = values.nodes.len();
+            values.nodes.push(RelativeNode { parent: at, name: &child.name, index });
+            if is_value {
+                values.leaves.entry(child.name.as_str()).and_modify(|previous| *previous = None).or_insert(Some(below));
+            } else {
+                pending.push((child, Some(below)));
+            }
+        }
+    }
+    Some(values)
+}
+
+/// The names of every subform, area and exclusion group of the template.
 fn container_names(tpl: &Template) -> std::collections::HashSet<&str> {
     let mut names: std::collections::HashSet<&str> = tpl.root.common.name.as_deref().into_iter().collect();
     let mut pending: Vec<&[Node]> = vec![&tpl.root.children];
@@ -141,6 +242,10 @@ fn container_names(tpl: &Template) -> std::collections::HashSet<&str> {
             let (common, children) = match node {
                 Node::Subform(sf) => (&sf.common, &sf.children),
                 Node::Area(a) => (&a.common, &a.children),
+                Node::ExclGroup(group) => {
+                    names.extend(group.common.name.as_deref());
+                    continue;
+                }
                 _ => continue,
             };
             names.extend(common.name.as_deref());
@@ -350,4 +455,27 @@ pub(crate) fn fields_with_ids(tpl: &Template) -> Vec<(&str, String, &Field)> {
 
 pub(super) fn path_som(path: &DataPath) -> String {
     path.iter().map(|(n, i)| format!("{n}[{i}]")).collect::<Vec<_>>().join(".")
+}
+
+#[cfg(test)]
+mod binding_budget_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_wrapping_path_cannot_amplify_a_single_name_across_many_candidates() {
+        let leaf = |name: String| DataNode { name, ..DataNode::default() };
+        let scope = DataNode {
+            children: vec![DataNode {
+                name: "wrapper".repeat(MAX_BIND_PATH_BYTES / 7 + 1),
+                children: (0..100).map(|i| leaf(format!("field{i}"))).collect(),
+                ..DataNode::default()
+            }],
+            ..DataNode::default()
+        };
+        let values = scope_values(&scope, &Default::default()).unwrap();
+        // One node per shared path prefix, not one owned copy of that long name per leaf.
+        assert_eq!(values.nodes.len(), 101);
+        assert!(values.path("field0").is_err());
+        assert!(values.path("field99").is_err());
+    }
 }

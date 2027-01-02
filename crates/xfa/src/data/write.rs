@@ -57,7 +57,7 @@ pub fn write_datasets_with(
     fields: &[FieldDatum],
     reuse: Option<ObjRef>,
 ) -> Result<DatasetsWrite, XfaError> {
-    let wants = with_template(doc, tpl, |t| wanted_in_data(doc, fields, t));
+    let wants = with_template(doc, tpl, |t| wanted_in_data(doc, fields, t))?;
     rewrite(doc, &[Op::Values(&wants)], reuse)
 }
 

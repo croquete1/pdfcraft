@@ -5,7 +5,10 @@
 //! Binding is the default "normal" one: a field's data node is named after the field and nested
 //! under nodes named after its named ancestor subforms, repeated instances as repeated sibling
 //! elements. Areas are named in SOM expressions but are not data scopes, so their contents bind
-//! under the area's parent ([`data_path`]). Explicit `bind ref` expressions are not followed.
+//! under the area's parent ([`data_path`]). Static forms may also resolve a missing field's
+//! path to a unique existing value inside a container absent from the template. The search
+//! does not enter another template scope and never uses an incomplete map. Generated dynamic
+//! fields and explicit script data paths stay exact. Explicit `bind ref` expressions are not followed.
 
 use std::collections::HashMap;
 

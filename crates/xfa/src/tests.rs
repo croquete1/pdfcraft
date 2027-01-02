@@ -8729,12 +8729,23 @@ fn xfa_line_without_width_is_vertical_and_without_height_is_horizontal() {
     );
 }
 
+fn wrapped_data_xdp(template: &str, data: &str) -> String {
+    format!(
+        r##"<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="form1">{template}</subform></template><xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>{data}</form1></xfa:data></xfa:datasets></xdp:xdp>"##
+    )
+}
+
 /// A static form whose template root `form1` holds `template` and whose data is `data`.
 fn wrapped_data_form(template: &str, data: &str) -> Document {
-    let xdp = format!(
-        r##"<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="form1">{template}</subform></template><xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>{data}</form1></xfa:data></xfa:datasets></xdp:xdp>"##
-    );
-    Document::open(Arc::new(shell(&xdp))).unwrap()
+    let xdp = wrapped_data_xdp(template, data);
+    // Unlike the dynamic placeholder shell, this fixture has existing AcroForm fields.
+    let mut doc = Document::open(Arc::new(static_shell(""))).unwrap();
+    let catalog = doc.get(doc.root().unwrap());
+    let acro = doc.resolve(catalog.as_dict().unwrap().get(b"AcroForm").unwrap());
+    let xfa = acro.as_dict().unwrap().get(b"XFA").and_then(Object::as_ref).unwrap();
+    doc.set(xfa, Object::Stream(pdfcraft_cos::Stream::flate(Dict::new(), xdp.as_bytes())));
+    assert!(!crate::is_dynamic(&doc));
+    doc
 }
 
 /// #5337: a field binds to its data node inside a container the template doesn't have, and the
@@ -8767,6 +8778,10 @@ fn a_field_does_not_bind_to_another_fields_value_or_guess_between_namesakes() {
     let name = r#"<field name="Name"><ui><textEdit/></ui></field>"#;
     for (template, data) in [
         (format!(r#"{name}<subform name="Address">{name}</subform>"#), "<Address><Name>Oslo</Name></Address>".to_string()),
+        (
+            format!(r#"{name}<exclGroup name="Choice"><field name="Name"><ui><checkButton/></ui></field></exclGroup>"#),
+            "<Choice><Name>Y</Name></Choice>".to_string(),
+        ),
         (name.to_string(), "<Left><Name>A</Name></Left><Right><Name>B</Name></Right>".to_string()),
         // Too much data to look through.
         (name.to_string(), format!("<Root>{}<Name>A</Name></Root>", "<x/>".repeat(1000))),
@@ -8790,4 +8805,70 @@ fn a_password_inside_a_container_the_template_lacks_is_cleared() {
     assert!(crate::has_password_values(&doc));
     crate::clear_password_values(&mut doc).unwrap();
     assert!(!String::from_utf8(xfa_bytes(&doc)).unwrap().contains("hunter2"));
+}
+
+/// A dynamic form's generated fields use exact paths; an unrelated wrapped value is not a
+/// password used by those fields and must be preserved through cleanup.
+#[test]
+fn dynamic_password_cleanup_does_not_consume_unbound_wrapped_data() {
+    let template = r#"<field name="Secret" w="2in" h="0.3in"><ui><passwordEdit/></ui></field>"#;
+    let xdp = wrapped_data_xdp(template, "<RootSub><Secret>unbound-value</Secret></RootSub>");
+    let mut doc = Document::open(Arc::new(shell(&xdp))).unwrap();
+    assert!(crate::is_dynamic(&doc));
+    assert!(!crate::has_password_values(&doc));
+    assert_eq!(crate::clear_password_values(&mut doc).unwrap(), 0);
+    assert!(crate::render_into(&mut doc).unwrap().fields > 0);
+    let ordinary_path = som_to_path("form1[0].Secret[0]");
+    let unrelated_path = som_to_path("form1[0].RootSub[0].Secret[0]");
+    write_data_value(&mut doc, &ordinary_path, "typed-example").unwrap();
+    assert!(crate::has_password_values(&doc));
+    assert_eq!(crate::clear_password_values(&mut doc).unwrap(), 1);
+    let data = crate::data_of(&doc).unwrap();
+    assert_eq!(data.text_at(&ordinary_path), Some(""));
+    assert_eq!(data.text_at(&unrelated_path), Some("unbound-value"));
+}
+
+/// Several static fields under one scope keep their own wrapped values through writes and
+/// a reopen, including a multi-select and direct data that must take precedence.
+#[test]
+fn several_wrapped_fields_keep_values_and_unbound_siblings_across_save() {
+    let mut template = String::new();
+    let mut values = String::from("<RootSub><Unbound>keep</Unbound><Choices><value>A</value><value>B</value></Choices>");
+    let mut fields = Vec::new();
+    for i in 0..64 {
+        template.push_str(&format!(r#"<field name="N{i}"><ui><textEdit/></ui></field>"#));
+        values.push_str(&format!("<N{i}>old{i}</N{i}>"));
+        fields.push(FieldDatum {
+            obj: pdfcraft_cos::ObjRef::new(9000 + i, 0),
+            name: format!("form1[0].N{i}[0]"),
+            data: FieldData::Text(format!("new{i}")),
+        });
+    }
+    template.push_str(r#"<field name="Choices"><ui><choiceList open="multiSelect"/></ui></field>"#);
+    values.push_str("</RootSub><N0>direct</N0>");
+    fields.push(FieldDatum { obj: pdfcraft_cos::ObjRef::new(9064, 0), name: "form1[0].Choices[0]".into(), data: FieldData::Text("B\nC".into()) });
+    let mut doc = wrapped_data_form(&template, &values);
+    let read = read_values(&doc, &fields);
+    assert_eq!(read.len(), fields.len());
+    assert_eq!(read[0].1, FieldData::Text("direct".into()));
+    assert_eq!(read[64].1, FieldData::Text("A\nB".into()));
+    assert!(write_datasets(&mut doc, &fields).unwrap().written);
+    let bytes = write_incremental(&doc, &SaveOptions::default()).unwrap();
+    let reopened = Document::open(Arc::new(bytes)).unwrap();
+    let read = read_values(&reopened, &fields);
+    assert_eq!(read, fields.iter().map(|f| (f.name.clone(), f.data.clone())).collect::<Vec<_>>());
+    let data = crate::data_of(&reopened).unwrap();
+    assert_eq!(data.text_at(&som_to_path("form1[0].RootSub[0].Unbound[0]")), Some("keep"));
+    assert_eq!(data.text_at(&som_to_path("form1[0].RootSub[0].N0[0]")), Some("old0"));
+}
+/// A large static data scope with no exact password node is an incomplete binding check,
+/// not evidence that the file does not hold a previously bound value.
+#[test]
+fn incomplete_static_password_binding_check_refuses_save_cleanup() {
+    let template = r#"<field name="Secret"><ui><passwordEdit/></ui></field>"#;
+    let values = format!("<RootSub>{}<Secret>placeholder</Secret></RootSub>", "<Item/>".repeat(1001));
+    let mut doc = wrapped_data_form(template, &values);
+    assert!(crate::has_password_values(&doc));
+    assert!(matches!(crate::clear_password_values(&mut doc), Err(crate::XfaError::TooLarge(_))));
+    assert!(String::from_utf8_lossy(&xfa_bytes(&doc)).contains("<Secret>placeholder</Secret>"));
 }

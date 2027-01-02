@@ -1,5 +1,5 @@
 use super::dates::{data_date_pattern, data_to_iso, iso_to_data, iso_to_pattern, pattern_to_iso};
-use super::path::{Binder, data_path, parse_datasets, som_to_path};
+use super::path::{Binder, MAX_BIND_OUTPUT_BYTES, charge_path, data_path, parse_datasets, som_to_path, wrapped_bindings};
 use super::{DataPath, Dict, Document, ObjRef, Object, Template};
 
 /// What a field holds, for writing the datasets.
@@ -210,19 +210,24 @@ pub(super) fn wanted(doc: &Document, fields: &[FieldDatum], tpl: Option<&Templat
 }
 
 /// [`wanted`], each value at the data node the document's data has for it ([`Binder`]).
-pub(super) fn wanted_in_data(doc: &Document, fields: &[FieldDatum], tpl: Option<&Template>) -> Vec<Want> {
+pub(super) fn wanted_in_data(doc: &Document, fields: &[FieldDatum], tpl: Option<&Template>) -> Result<Vec<Want>, super::XfaError> {
     let mut wants = wanted(doc, fields, tpl);
+    if !wrapped_bindings(doc) {
+        return Ok(wants);
+    }
     let laid_out: std::collections::HashSet<String> = fields.iter().filter(|f| is_laid_out(doc, f)).map(|f| som_of(doc, f)).collect();
     if wants.iter().all(|w| laid_out.contains(&w.som)) {
-        return wants;
+        return Ok(wants);
     }
-    let Ok(Some(p)) = crate::read_packets(doc) else { return wants };
-    let Some(data) = parse_datasets(&p.xdp) else { return wants };
-    let binder = Binder::new(tpl, &data);
+    let Ok(Some(p)) = crate::read_packets(doc) else { return Ok(wants) };
+    let Some(data) = parse_datasets(&p.xdp) else { return Ok(wants) };
+    let mut binder = Binder::new(tpl, &data);
+    let mut remaining = MAX_BIND_OUTPUT_BYTES;
     for want in wants.iter_mut().filter(|w| !laid_out.contains(&w.som)) {
         want.path = binder.path(std::mem::take(&mut want.path));
+        charge_path(&want.path, &mut remaining)?;
     }
-    wants
+    Ok(wants)
 }
 
 /// Whether PdfCraft laid the field out from its template (a dynamic form). The layout reads the
@@ -248,7 +253,7 @@ pub fn read_values_with(doc: &Document, tpl: Option<&Template>, fields: &[FieldD
 fn values_at(doc: &Document, tpl: Option<&Template>, fields: &[FieldDatum]) -> Vec<(String, FieldData)> {
     let Ok(Some(p)) = crate::read_packets(doc) else { return Vec::new() };
     let Some(data) = parse_datasets(&p.xdp) else { return Vec::new() };
-    let binder = Binder::new(tpl, &data);
+    let mut binder = Binder::new(tpl.filter(|_| wrapped_bindings(doc)), &data);
     let mut out = Vec::new();
     for f in fields {
         let som = som_of(doc, f);
