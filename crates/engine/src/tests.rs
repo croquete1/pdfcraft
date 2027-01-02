@@ -8433,6 +8433,49 @@ fn edited_text_keeps_every_space_typed_through_save_and_reopen() {
     assert_eq!(blocks[0].editor_text, typed);
 }
 
+/// #5207: the actual EditTextBlock entrypoint renders every edited glyph even when a generator
+/// puts each source row in its own tight clip. Compare the saved output to the same unboxed text.
+#[test]
+fn edit_text_block_keeps_isolated_text_boxes_visible_after_save() {
+    use pdfcraft_cos::{Dict, Document as CosDocument, ObjRef, Object, Stream};
+    let cases = [
+        ("q 20 146 17 14 re W n BT /F1 10 Tf 20 150 Td (abc) Tj ET Q", "BT /F1 10 Tf 20 150 Td (abc) Tj ET", "abcdefghijklmnop"),
+        (
+            "q 20 146 50 14 re W n BT /F1 10 Tf 20 150 Td (price one) Tj ET Q \
+          q 20 132 50 14 re W n BT /F1 10 Tf 20 136 Td (price two) Tj ET Q \
+          q 20 118 50 14 re W n BT /F1 10 Tf 20 122 Td (price end) Tj ET Q",
+            "BT /F1 10 Tf 20 150 Td (price one) Tj ET \
+          BT /F1 10 Tf 20 136 Td (price two) Tj ET \
+          BT /F1 10 Tf 20 122 Td (price end) Tj ET",
+            "value1\nvalue2\nvalue3",
+        ),
+    ];
+    let partial = (cases[1].0, cases[1].1, "price one\nprice six\nprice end");
+    for (clipped, unboxed, text) in cases.into_iter().chain([partial]) {
+        let render = |source: &str| {
+            let mut cos = CosDocument::open(Arc::new(fixture(1))).unwrap();
+            cos.set(ObjRef::new(5, 0), Object::Stream(Stream::from_raw(Dict::new(), source.as_bytes().to_vec())));
+            let bytes = Arc::new(pdfcraft_cos::write_full(&cos, &Default::default()).unwrap());
+            let mut s = Session::new();
+            let id = s.open("boxes.pdf", None, bytes, None).unwrap();
+            s.apply(id, Edit::EditTextBlock { page: 0, block: 0, text: text.into(), style: pdfcraft_edit::BlockStyle::default() }).unwrap();
+            let bytes = s.save_bytes(id).unwrap();
+            let reopened = s.open("edited.pdf", None, bytes, None).unwrap();
+            render_page(&s, reopened)
+        };
+        let expected = render(unboxed);
+        let actual = render(clipped);
+        let (expected_pixels, expected_tail) = expected.rgba.as_chunks::<4>();
+        let (actual_pixels, actual_tail) = actual.rgba.as_chunks::<4>();
+        assert!(expected_tail.is_empty() && actual_tail.is_empty());
+        assert_eq!(expected_pixels.len(), actual_pixels.len());
+        assert!(expected_pixels.iter().filter(|pixel| pixel[..3].iter().all(|c| *c < 128)).count() > 100);
+        assert_eq!((actual.width, actual.height), (expected.width, expected.height));
+        let difference = actual_pixels.iter().zip(expected_pixels).filter(|(actual, expected)| actual != expected).count();
+        assert_eq!(difference, 0, "clipped text differs from identical unboxed text for {text}");
+    }
+}
+
 /// A new document, or one restored from recovery, has never been written where it belongs: undo
 /// back to the bytes it was opened from must not make it clean, or closing it would discard the
 /// whole document without asking. Saving makes it clean; Revert of a saved one too.
