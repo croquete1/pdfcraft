@@ -2310,6 +2310,7 @@ fn data_ops_of_one_event_are_one_datasets_rewrite() {
 /// must create a separate datasets stream and must not change that attachment's bytes or dict.
 #[test]
 fn editing_shared_xfa_stream_preserves_embedded_file() {
+    use crate::data::{DataOp, write_data_ops};
     let mut doc = Document::open(Arc::new(static_shell("<form1><page1><name>Ada</name></page1></form1>"))).unwrap();
     let root = doc.root().unwrap();
     let catalog = doc.get(root);
@@ -2329,17 +2330,25 @@ fn editing_shared_xfa_stream_preserves_embedded_file() {
     names.set(b"EmbeddedFiles".to_vec(), Object::Dict(embedded));
     doc.update_dict(root, |catalog| catalog.set(b"Names".to_vec(), Object::Dict(names))).unwrap();
 
-    let report = write_data_value(&mut doc, &som_to_path("form1[0].page1[0].name[0]"), "Bea").unwrap();
-    assert!(report.written);
-    assert_ne!(report.stream, Some(xfa_ref), "shared XFA must be copied, not overwritten");
-    assert_eq!(doc.get(xfa_ref).as_ref(), original_stream.as_ref(), "the attachment stream and its dictionary must not change");
-    assert!(String::from_utf8_lossy(&xfa_bytes(&doc)).contains("<name>Bea</name>"));
+    // The reuse hint and an edited object are neither evidence of exclusive ownership.
+    for (reuse, edited) in [(None, false), (Some(xfa_ref), false), (None, true)] {
+        let mut candidate = doc.clone();
+        if edited {
+            candidate.set(xfa_ref, original_stream.as_ref().clone());
+        }
+        let report =
+            write_data_ops(&mut candidate, &[DataOp::Value { path: som_to_path("form1[0].page1[0].name[0]"), text: "Bea".into() }], reuse).unwrap();
+        assert!(report.written);
+        assert_ne!(report.stream, Some(xfa_ref), "shared XFA must be copied, not overwritten");
+        assert_eq!(candidate.get(xfa_ref).as_ref(), original_stream.as_ref(), "the attachment stream and its dictionary must not change");
+        assert!(String::from_utf8_lossy(&xfa_bytes(&candidate)).contains("<name>Bea</name>"));
+    }
 }
 
-/// In a document too large to check for sharing, a second edit reuses the stream the first wrote,
-/// and the AcroForm is never copied.
+/// Many direct scalar values must not consume the indirect-object budget. Edits continue to reuse
+/// the exclusive datasets stream.
 #[test]
-fn edits_of_a_document_too_large_to_walk_leave_one_new_stream() {
+fn edits_of_document_with_many_scalar_values_reuse_stream() {
     let mut doc = Document::open(Arc::new(static_shell("<form1><page1><name>Ada</name></page1></form1>"))).unwrap();
     let root = doc.root().unwrap();
     doc.update_dict(root, |catalog| catalog.set(b"Large".to_vec(), Object::Array(vec![Object::Null; 100_001]))).unwrap();
@@ -2347,7 +2356,7 @@ fn edits_of_a_document_too_large_to_walk_leave_one_new_stream() {
     let path = som_to_path("form1[0].page1[0].name[0]");
     let first = write_data_value(&mut doc, &path, "Bea").unwrap();
     let after_first = doc.object_numbers().len();
-    assert!(after_first <= before + 1, "only the stream may be new");
+    assert_eq!(after_first, before, "the exclusive stream is reused even with many scalar values");
     let second = write_data_value(&mut doc, &path, "Cleo").unwrap();
     assert_eq!(second.stream, first.stream);
     assert_eq!(doc.object_numbers().len(), after_first, "the second edit adds nothing");
@@ -2369,14 +2378,79 @@ fn editing_xfa_does_not_modify_a_shared_acroform_or_its_stream() {
     })
     .unwrap();
 
+    for case in 0..3 {
+        let mut candidate = doc.clone();
+        if case == 1 {
+            candidate.update_dict(root, |catalog| catalog.set(b"Large".to_vec(), Object::Array(vec![Object::Null; 100_001]))).unwrap();
+        } else if case == 2 {
+            // Exceed the depth limit without allocating a huge document; unknown ownership
+            // must take the same safe copy path as a known shared object.
+            let mut deep = Object::Null;
+            for _ in 0..129 {
+                deep = Object::Array(vec![deep]);
+            }
+            candidate.update_dict(root, |catalog| catalog.set(b"Deep".to_vec(), deep)).unwrap();
+        }
+        let result = write_data_value(&mut candidate, &som_to_path("form1[0].page1[0].name[0]"), "Bea").unwrap();
+        assert!(result.written);
+        assert_ne!(result.stream, Some(old_xfa), "the stream belongs to the shared AcroForm");
+        assert_eq!(candidate.get(acro_ref).as_ref(), &Object::Dict(original_acro.clone()), "the alternate AcroForm reference retains its data");
+        assert_eq!(candidate.get(old_xfa).as_ref(), original_stream.as_ref());
+        let updated_acro = candidate.get(root).as_dict().unwrap().get(b"AcroForm").and_then(Object::as_ref).unwrap();
+        assert_ne!(updated_acro, acro_ref, "editing must install a private AcroForm in the catalog");
+        assert!(String::from_utf8_lossy(&xfa_bytes(&candidate)).contains("<name>Bea</name>"));
+    }
+}
+
+/// An unresolved reachable reference makes the ownership proof incomplete, even if the
+/// datasets and AcroForm appear exclusive in the objects that could be read.
+#[test]
+fn xfa_ownership_uncertain_on_dangling_reference_preserves_original_objects() {
+    let mut doc = Document::open(Arc::new(static_shell("<form1><page1><name>Ada</name></page1></form1>"))).unwrap();
+    let root = doc.root().unwrap();
+    let original_acro = doc.get(root).as_dict().unwrap().get(b"AcroForm").unwrap().as_dict().unwrap().clone();
+    let old_xfa = original_acro.get(b"XFA").and_then(Object::as_ref).unwrap();
+    let original_stream = doc.get(old_xfa);
+    let acro_ref = doc.add(Object::Dict(original_acro.clone()));
+    let missing = pdfcraft_cos::ObjRef::new(9000, 0);
+    assert!(matches!(doc.get(missing).as_ref(), Object::Null));
+    doc.update_dict(root, |c| {
+        c.set(b"AcroForm".to_vec(), Object::Ref(acro_ref));
+        c.set(b"Unresolved".to_vec(), Object::Ref(missing));
+    })
+    .unwrap();
     let result = write_data_value(&mut doc, &som_to_path("form1[0].page1[0].name[0]"), "Bea").unwrap();
     assert!(result.written);
-    assert_ne!(result.stream, Some(old_xfa), "the stream belongs to the shared AcroForm");
-    assert_eq!(doc.get(acro_ref).as_ref(), &Object::Dict(original_acro), "the alternate AcroForm reference retains its data");
+    assert_ne!(result.stream, Some(old_xfa), "unresolved object may alias the stream");
+    assert_eq!(doc.get(acro_ref).as_ref(), &Object::Dict(original_acro));
     assert_eq!(doc.get(old_xfa).as_ref(), original_stream.as_ref());
-    let updated_acro = doc.get(root).as_dict().unwrap().get(b"AcroForm").and_then(Object::as_ref).unwrap();
-    assert_ne!(updated_acro, acro_ref, "editing must install a private AcroForm in the catalog");
-    assert!(String::from_utf8_lossy(&xfa_bytes(&doc)).contains("<name>Bea</name>"));
+    let updated = doc.get(root).as_dict().unwrap().get(b"AcroForm").and_then(Object::as_ref).unwrap();
+    assert_ne!(updated, acro_ref, "copy the uncertain indirect owner as well");
+}
+
+/// A stream with a malformed encoded body can still carry a valid indirect reference in
+/// its dictionary. Ownership comes from those references, not from decoding its bytes.
+#[test]
+fn xfa_ownership_checks_references_in_truncated_stream_dictionaries() {
+    let mut doc = Document::open(Arc::new(static_shell("<form1><page1><name>Ada</name></page1></form1>"))).unwrap();
+    let root = doc.root().unwrap();
+    let catalog = doc.get(root);
+    let acro = doc.resolve(catalog.as_dict().unwrap().get(b"AcroForm").unwrap());
+    let old_xfa = acro.as_dict().unwrap().get(b"XFA").and_then(Object::as_ref).unwrap();
+    let original_stream = doc.get(old_xfa);
+    let mut dict = Dict::new();
+    dict.set(b"Filter".to_vec(), Object::name("FlateDecode"));
+    dict.set(b"Other".to_vec(), Object::Ref(old_xfa));
+    let broken = pdfcraft_cos::Stream::from_raw(dict, vec![0x78, 0x9c]);
+    assert!(broken.decoded_strict().is_err());
+    let broken = Object::Stream(broken);
+    let holder = doc.add(broken.clone());
+    doc.update_dict(root, |c| c.set(b"Holder".to_vec(), Object::Ref(holder))).unwrap();
+    let result = write_data_value(&mut doc, &som_to_path("form1[0].page1[0].name[0]"), "Bea").unwrap();
+    assert!(result.written);
+    assert_ne!(result.stream, Some(old_xfa));
+    assert_eq!(doc.get(old_xfa).as_ref(), original_stream.as_ref());
+    assert_eq!(doc.get(holder).as_ref(), &broken);
 }
 
 /// Sharing an indirect XFA array also shares its datasets element even when the stream has

@@ -43,8 +43,8 @@ pub fn write_datasets(doc: &mut Document, fields: &[FieldDatum]) -> Result<Datas
     write_datasets_reusing(doc, fields, None)
 }
 
-/// [`write_datasets`], replacing the stream `reuse` in place when the packet is that stream
-/// (written earlier in the same edit) rather than adding another.
+/// [`write_datasets`], accepting a caller's reuse hint for a stream written earlier in the edit.
+/// Only proven exclusive ownership allows an in-place replacement, regardless of that hint.
 pub fn write_datasets_reusing(doc: &mut Document, fields: &[FieldDatum], reuse: Option<ObjRef>) -> Result<DatasetsWrite, XfaError> {
     write_datasets_with(doc, None, fields, reuse)
 }
@@ -94,9 +94,9 @@ thread_local! {
 }
 
 /// Apply `ops` to the datasets packet, in order, as one rewrite of it: everything one script
-/// event changed becomes a single new datasets stream. When the packet is already the stream
-/// `reuse` (written earlier for the same event), that stream is replaced in place instead of
-/// a new one being added. The stream written is in the report.
+/// event changed becomes a single datasets stream. The stream is replaced in place only when
+/// exclusive ownership can be established, regardless of the caller's reuse hint. The stream
+/// written is in the report.
 pub fn write_data_ops(doc: &mut Document, ops: &[DataOp], reuse: Option<ObjRef>) -> Result<DatasetsWrite, XfaError> {
     // Runs of values (and instances) merge in one pass; a value set twice keeps the last.
     let mut steps: Vec<Vec<Want>> = Vec::new();
@@ -179,78 +179,99 @@ pub fn write_data_ops(doc: &mut Document, ops: &[DataOp], reuse: Option<ObjRef>)
     Ok(written)
 }
 
-/// Whether each indirect object on the AcroForm → XFA → datasets path is exclusive.
-///
-/// Count incoming edges, including references from multiple distinct parents, while expanding
-/// each reachable indirect object only once. A shared ancestor must be copied before an XFA
-/// edit, even if the datasets stream has only one *direct* incoming edge (#5155).
-///
-/// `None` when the document is too large to tell.
-fn exclusive_refs(doc: &Document, refs: [Option<ObjRef>; 3]) -> Option<[bool; 3]> {
-    const MAX_WALK: usize = 100_000;
+/// Bounded ownership examination: indirect-object count is independent of the number of
+/// direct values, and neither a wide array nor a stream's contents is cloned.
+const MAX_WALK_OBJECTS: usize = 100_000;
+const MAX_WALK_VALUES: usize = 2_000_000;
+const MAX_WALK_DEPTH: usize = 128;
 
-    let mut stack: Vec<Object> = doc.trailer().iter().map(|(_, v)| v.clone()).collect();
-    let mut visited = std::collections::HashSet::new();
-    let mut incoming = [0u8; 3];
-    let mut walked = 0usize;
-    while let Some(obj) = stack.pop() {
-        walked = walked.saturating_add(1);
-        if walked > MAX_WALK {
+struct OwnershipWalk {
+    tracked: [Option<ObjRef>; 3],
+    incoming: [u8; 3],
+    visited: std::collections::HashSet<u32>,
+    pending: Vec<u32>,
+    remaining: usize,
+}
+
+impl OwnershipWalk {
+    fn visit(&mut self, obj: &Object, depth: usize) -> Option<()> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        if depth > MAX_WALK_DEPTH {
             return None;
         }
         match obj {
             Object::Ref(r) => {
-                for (i, tracked) in refs.iter().enumerate() {
-                    if *tracked == Some(r) {
-                        incoming[i] = incoming[i].saturating_add(1);
+                // Be conservative about references with different generations: repaired PDFs
+                // can accept both generations for the same object slot.
+                for (i, tracked) in self.tracked.iter().enumerate() {
+                    if tracked.is_some_and(|t| t.num == r.num) {
+                        self.incoming[i] = self.incoming[i].saturating_add(1);
                     }
                 }
-                if visited.insert(r.num) {
-                    if stack.len() >= MAX_WALK {
+                if self.visited.insert(r.num) {
+                    if self.visited.len() > MAX_WALK_OBJECTS {
                         return None;
                     }
-                    stack.push((*doc.get(r)).clone());
+                    self.pending.push(r.num);
                 }
             }
             Object::Array(items) => {
-                if stack.len().saturating_add(items.len()) > MAX_WALK {
-                    return None;
+                for item in items {
+                    self.visit(item, depth + 1)?;
                 }
-                stack.extend(items);
             }
             Object::Dict(dict) => {
                 for (_, value) in dict.iter() {
-                    if stack.len() >= MAX_WALK {
-                        return None;
-                    }
-                    stack.push(value.clone());
+                    self.visit(value, depth + 1)?;
                 }
             }
             Object::Stream(stream) => {
                 for (_, value) in stream.dict.iter() {
-                    if stack.len() >= MAX_WALK {
-                        return None;
-                    }
-                    stack.push(value.clone());
+                    self.visit(value, depth + 1)?;
                 }
             }
             _ => {}
         }
+        Some(())
     }
-    Some(std::array::from_fn(|i| refs[i].is_none_or(|_| incoming[i] == 1)))
 }
 
-/// Whether the datasets stream `stream`, and the AcroForm that leads to it, may be overwritten in
-/// place. A stream this session already wrote may, without looking further, so the document is
-/// walked at most once per save. In a document too large to walk, the stream is written as a new
-/// object and the AcroForm is updated in place.
-fn in_place(doc: &Document, acro: Option<ObjRef>, xfa: Option<ObjRef>, stream: Option<ObjRef>, reuse: Option<ObjRef>) -> (bool, bool) {
-    if stream.is_some_and(|r| reuse == Some(r) || doc.is_edited(r.num)) {
-        return (true, true);
+/// Whether each indirect object on the AcroForm → XFA → datasets path is exclusive.
+/// Count incoming references, expanding each live object slot once. Missing proof (including
+/// unreadable objects and the work limits above) is not proof of exclusivity.
+fn exclusive_refs(doc: &Document, refs: [Option<ObjRef>; 3]) -> Option<[bool; 3]> {
+    let mut walk =
+        OwnershipWalk { tracked: refs, incoming: [0; 3], visited: std::collections::HashSet::new(), pending: Vec::new(), remaining: MAX_WALK_VALUES };
+    for (_, value) in doc.trailer().iter() {
+        walk.visit(value, 0)?;
     }
-    match exclusive_refs(doc, [acro, xfa, stream.filter(|_| stream != xfa)]) {
+    while let Some(num) = walk.pending.pop() {
+        // A load failure may hide a reference. Keep the affected objects unchanged.
+        let obj = doc.try_get(num).ok()?;
+        // An unresolved object number is not evidence that no other path owns the stream.
+        // A genuine indirect null has a live generation; unlike a dangling reference, its
+        // value cannot hide an edge.
+        if matches!(obj.as_ref(), Object::Null) && doc.accepted_generations(num).is_empty() {
+            return None;
+        }
+        walk.visit(&obj, 0)?;
+    }
+    // Repair can leave some syntax or generations unrepresented in the object model.
+    if doc.rebuilt_with_unsettled_generations() || !doc.repaired_objects().is_empty() {
+        return None;
+    }
+    Some(std::array::from_fn(|i| refs[i].is_none_or(|_| walk.incoming[i] == 1)))
+}
+
+/// Only mutate objects whose exclusive ownership was proven. An overlay edit or reuse hint
+/// does not establish ownership: another path may already reference that object, or have
+/// started referencing it since the earlier edit. When the walk cannot finish, copy both
+/// objects if indirect. The conservative path can leave superseded objects on incremental
+/// saves, but never changes another path's data.
+fn in_place(doc: &Document, acro: Option<ObjRef>, xfa: Option<ObjRef>, stream: Option<ObjRef>) -> (bool, bool) {
+    match exclusive_refs(doc, [acro, xfa, stream.filter(|s| xfa.is_none_or(|x| x.num != s.num))]) {
         Some(exclusive) => (exclusive.into_iter().all(|v| v), exclusive[0]),
-        None => (false, true),
+        None => (false, false),
     }
 }
 
@@ -270,7 +291,7 @@ fn put_stream(doc: &mut Document, old: Option<&Object>, bytes: &[u8], exclusive:
 /// Longest packet text written (the packets together are read up to 64 MB).
 pub(super) const MAX_PACKET_WRITE: usize = 48 << 20;
 
-pub(super) fn rewrite(doc: &mut Document, ops: &[Op], reuse: Option<ObjRef>) -> Result<DatasetsWrite, XfaError> {
+pub(super) fn rewrite(doc: &mut Document, ops: &[Op], _reuse: Option<ObjRef>) -> Result<DatasetsWrite, XfaError> {
     let mut report = DatasetsWrite::default();
     if ops.is_empty() {
         return Ok(report);
@@ -297,7 +318,7 @@ pub(super) fn rewrite(doc: &mut Document, ops: &[Op], reuse: Option<ObjRef>) -> 
                     if !readable(&t, Within::Packet, warnings) {
                         return Ok(report);
                     }
-                    let (exclusive, acro_in_place) = in_place(doc, acro_ref, xfa.as_ref(), existing.as_ref(), reuse);
+                    let (exclusive, acro_in_place) = in_place(doc, acro_ref, xfa.as_ref(), existing.as_ref());
                     acro_exclusive = acro_in_place;
                     let r = put_stream(doc, Some(&existing), &encode(&t, encoding), exclusive);
                     report.stream = Some(r);
@@ -315,7 +336,7 @@ pub(super) fn rewrite(doc: &mut Document, ops: &[Op], reuse: Option<ObjRef>) -> 
                     if !readable(&text, Within::Packet, warnings) {
                         return Ok(report);
                     }
-                    acro_exclusive = in_place(doc, acro_ref, xfa.as_ref(), None, reuse).1;
+                    acro_exclusive = in_place(doc, acro_ref, xfa.as_ref(), None).1;
                     let r = doc.add(Object::Stream(Stream::flate(Dict::new(), text.as_bytes())));
                     report.stream = Some(r);
                     let pos = items.iter().position(|n| n.as_string().is_some_and(|s| s.to_text() == "postamble")).unwrap_or(items.len());
@@ -331,7 +352,7 @@ pub(super) fn rewrite(doc: &mut Document, ops: &[Op], reuse: Option<ObjRef>) -> 
             if !readable(&new, Within::Xdp, warnings) {
                 return Ok(report);
             }
-            let (exclusive, acro_in_place) = in_place(doc, acro_ref, xfa.as_ref(), xfa.as_ref(), reuse);
+            let (exclusive, acro_in_place) = in_place(doc, acro_ref, xfa.as_ref(), xfa.as_ref());
             acro_exclusive = acro_in_place;
             let r = put_stream(doc, Some(&xfa), &encode(&new, encoding), exclusive);
             report.stream = Some(r);
